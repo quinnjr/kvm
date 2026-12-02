@@ -55,6 +55,9 @@ static BUTTONS: AtomicU8 = AtomicU8::new(0);
 
 type Open = Arc<Mutex<HashSet<PathBuf>>>;
 
+/// Devices that couldn't be taken over, and when.
+static FAILED: LazyLock<Mutex<HashMap<PathBuf, Instant>>> = LazyLock::new(Default::default);
+
 /// A virtual device standing in for a taken-over one.
 struct Twin {
     out: VirtualDevice,
@@ -273,10 +276,11 @@ pub fn capture(state: State) {
 
 /// A virtual device that looks like `dev` to the desktop.
 fn twin(dev: &Device) -> std::io::Result<Twin> {
-    let name: String = format!("{PREFIX}{}", dev.name().unwrap_or("input"))
-        .chars()
-        .take(70) // the kernel allows 80 bytes
-        .collect();
+    let mut name = format!("{PREFIX}{}", dev.name().unwrap_or("input"));
+    // The kernel allows 80 bytes including the terminating NUL.
+    while name.len() > 78 {
+        name.pop();
+    }
     let mut twin = VirtualDevice::builder()?
         .name(&name)
         .input_id(dev.input_id())
@@ -316,14 +320,16 @@ fn scan(tx: &Sender<Msg>, open: &Open) -> usize {
         if !wanted(&dev) {
             continue;
         }
-        // Make the way back out before taking anything over.
-        let twin = match twin(&dev) {
-            Ok(twin) => twin,
-            Err(e) => {
-                eprintln!("can't create a virtual input device: {e}\n{SETUP}");
-                continue;
-            }
-        };
+        // A device that couldn't be taken over (another program holds it,
+        // say) is only retried once a minute.
+        if FAILED
+            .lock()
+            .unwrap()
+            .get(&path)
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+        {
+            continue;
+        }
         // A key held while we take over (say, the Enter that started us)
         // would have its release go to the twin, which never pressed it, and
         // stay stuck down for the desktop. Wait it out.
@@ -337,8 +343,35 @@ fn scan(tx: &Sender<Msg>, open: &Open) -> usize {
         }
         if let Err(e) = dev.grab() {
             eprintln!("can't take over {}: {e}", path.display());
+            FAILED.lock().unwrap().insert(path, Instant::now());
             continue;
         }
+        // The desktop already saw whatever queued up before the grab: drop it
+        // rather than pass it on a second time.
+        if dev.set_nonblocking(true).is_ok() {
+            for _ in 0..1000 {
+                if dev.fetch_events().is_err() {
+                    break; // drained
+                }
+            }
+            let _ = dev.set_nonblocking(false);
+        }
+        let twin = match twin(&dev) {
+            Ok(twin) => twin,
+            Err(e) => {
+                // Without a way back out, give the device back at once.
+                let _ = dev.ungrab();
+                static ONCE: AtomicBool = AtomicBool::new(false);
+                let setup = if ONCE.swap(true, Ordering::Relaxed) {
+                    ""
+                } else {
+                    SETUP
+                };
+                eprintln!("can't create a virtual input device: {e}\n{setup}");
+                FAILED.lock().unwrap().insert(path, Instant::now());
+                continue;
+            }
+        };
         println!("using {} ({})", dev.name().unwrap_or("?"), path.display());
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let _ = tx.send(Msg::Added(id, twin));
@@ -435,7 +468,9 @@ impl Input {
                 Some(rdev) => self.state.on_event(rdev),
                 // Smooth-scroll steps, unnamed keys, scan codes: they go
                 // wherever input is going, but only this machine can use them.
-                None => !self.state.active,
+                // Releases always pass, for keys held since before crossing
+                // (the kernel ignores a release for a key that isn't down).
+                None => !self.state.active || (ev.event_type() == Ev::KEY && value == 0),
             };
             if keep {
                 pass.push(ev);
