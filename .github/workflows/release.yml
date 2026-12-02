@@ -17,15 +17,10 @@ jobs:
     strategy:
       matrix:
         include:
-          # The server only runs on Windows; the client runs on both.
           - os: windows-latest
-            packages: -p kvm-server -p kvm-client
-            files: kvm-server kvm-client
             suffix: windows-x86_64
             ext: .exe
           - os: ubuntu-latest
-            packages: -p kvm-client
-            files: kvm-client
             suffix: linux-x86_64
             ext: ""
     runs-on: ${{ matrix.os }}
@@ -40,13 +35,13 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libx11-dev libxi-dev libxtst-dev
 
       - name: Build
-        run: cargo build --release --locked ${{ matrix.packages }}
+        run: cargo build --workspace --release --locked
 
       - name: Name binaries for the release
         shell: bash
         run: |
           mkdir dist
-          for bin in ${{ matrix.files }}; do
+          for bin in kvm-server kvm-client; do
             cp "target/release/$bin${{ matrix.ext }}" "dist/$bin-${{ matrix.suffix }}${{ matrix.ext }}"
           done
 

@@ -1,23 +1,18 @@
-//! Windows server implementation. See main.rs for an overview.
+//! Platform-independent server: the edge-crossing state machine and the
+//! network side. Input capture and screen geometry live in `platform`
+//! (win.rs or linux.rs). See main.rs for an overview.
 
 use crate::config::{Config, Edge};
+use crate::platform::{self, button_down, desktop, monitor_at, primary_center, set_cursor};
 use crate::proto::{self, SERVICE, Session};
 use mdns_sd::{ServiceDaemon, ServiceInfo};
-use rdev::{Event, EventType, Key, grab};
-use std::cell::RefCell;
+use rdev::{EventType, Key};
 use std::io::{self, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
-use winapi::shared::windef::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, POINT};
-use winapi::um::winuser::{
-    GetAsyncKeyState, GetMonitorInfoW, GetSystemMetrics, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos, SetProcessDpiAwarenessContext, VK_LBUTTON,
-    VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
-};
 
 /// The connected client: (connection number, screen size), or None.
 type Client = Arc<Mutex<Option<(u64, (f64, f64))>>>;
@@ -45,72 +40,28 @@ fn log(msg: String) {
     let _ = log.send(msg);
 }
 
-/// A screen area in physical pixels.
-struct Rect {
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
+/// A screen area in pixels.
+#[derive(Clone, Copy)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
 }
 
-/// The whole Windows desktop (all monitors).
-fn desktop() -> Rect {
-    let m = |i| unsafe { GetSystemMetrics(i) } as f64;
-    Rect {
-        x: m(SM_XVIRTUALSCREEN),
-        y: m(SM_YVIRTUALSCREEN),
-        w: m(SM_CXVIRTUALSCREEN),
-        h: m(SM_CYVIRTUALSCREEN),
-    }
-}
-
-/// The monitor at (or nearest to) a point.
-fn monitor_at(x: f64, y: f64) -> Rect {
-    let point = POINT {
-        x: x as i32,
-        y: y as i32,
-    };
-    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
-    info.cbSize = size_of::<MONITORINFO>() as u32;
-    unsafe { GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST), &mut info) };
-    let r = info.rcMonitor;
-    Rect {
-        x: r.left as f64,
-        y: r.top as f64,
-        w: (r.right - r.left).max(1) as f64,
-        h: (r.bottom - r.top).max(1) as f64,
-    }
-}
-
-fn set_cursor(x: f64, y: f64) {
-    unsafe { SetCursorPos(x as i32, y as i32) };
-}
-
-/// Centre of the primary monitor (which always starts at 0,0).
-fn primary_center() -> (f64, f64) {
-    let m = |i| unsafe { GetSystemMetrics(i) } as f64;
-    (m(SM_CXSCREEN) / 2.0, m(SM_CYSCREEN) / 2.0)
-}
-
-/// True while any mouse button is physically down (e.g. mid-drag).
-fn button_down() -> bool {
-    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
-        .into_iter()
-        .any(|vk| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0)
-}
-
-struct State {
+/// The edge-crossing state machine, fed every local input event.
+pub struct State {
     tx: Sender<Msg>, // to the network thread
     client: Client,
     conn: u64, // connection we crossed over to
     edge: Edge,
-    local: Rect,          // whole desktop
-    crossed: Rect,        // the monitor we crossed over from
-    remote: (f64, f64),   // client screen size
-    active: bool,         // true = input goes to the client
-    center: (f64, f64),   // local cursor is parked here while active
-    pos: (f64, f64),      // virtual cursor position on the client
-    held: Vec<EventType>, // presses sent to the client and not yet released
+    local: Rect,            // whole desktop
+    crossed: Rect,          // the monitor we crossed over from
+    remote: (f64, f64),     // client screen size
+    pub active: bool,       // true = input goes to the client
+    pub center: (f64, f64), // local cursor is parked here while active
+    pos: (f64, f64),        // virtual cursor position on the client
+    held: Vec<EventType>,   // presses sent to the client and not yet released
     /// Last key pressed on this machine and when: Windows auto-repeats only
     /// that key, and its repeats must not leak to the client after crossing.
     last_local: Option<(Key, Instant)>,
@@ -121,7 +72,9 @@ impl State {
         let _ = self.tx.send(Msg::Event(ev)); // the network thread lives as long as we do
     }
 
-    fn on_event(&mut self, ev: Event) -> Option<Event> {
+    /// Handles one local input event; true = let it through locally, false =
+    /// swallow it (it was forwarded, or is part of a crossing).
+    pub fn on_event(&mut self, ev: EventType) -> bool {
         let client = *self.client.lock().unwrap();
         match client {
             Some((id, size)) if !self.active => (self.conn, self.remote) = (id, size),
@@ -131,16 +84,13 @@ impl State {
                 self.leave();
                 // Only releases belong here: a click or key meant for the
                 // client must not land on whatever sits at the edge.
-                return match ev.event_type {
-                    EventType::KeyRelease(_) | EventType::ButtonRelease(_) => Some(ev),
-                    _ => None,
-                };
+                return matches!(ev, EventType::KeyRelease(_) | EventType::ButtonRelease(_));
             }
-            _ => return Some(ev), // nobody connected
+            _ => return true, // nobody connected
         }
 
         if !self.active {
-            match ev.event_type {
+            match ev {
                 EventType::KeyPress(k) => self.last_local = Some((k, Instant::now())),
                 EventType::KeyRelease(k) if self.last_local.is_some_and(|(l, _)| l == k) => {
                     self.last_local = None;
@@ -155,18 +105,18 @@ impl State {
                     // parked cursor position.
                     if hit && !button_down() {
                         self.enter(x, y);
-                        return None;
+                        return false;
                     }
                 }
                 _ => {}
             }
-            return Some(ev); // pass through locally
+            return true; // pass through locally
         }
 
-        let out = match ev.event_type {
+        let out = match ev {
             EventType::KeyPress(Key::ScrollLock) => {
                 self.leave();
-                return None;
+                return false;
             }
             EventType::MouseMove { x, y } => {
                 // The cursor is parked at `center` and every move is swallowed,
@@ -179,7 +129,7 @@ impl State {
                 };
                 if back {
                     self.leave();
-                    return None;
+                    return false;
                 }
                 self.pos = (
                     nx.clamp(0.0, self.remote.0 - 1.0),
@@ -199,7 +149,7 @@ impl State {
                     .is_some_and(|(l, t)| l == k && t.elapsed() < Duration::from_millis(1100)) =>
             {
                 self.last_local = Some((k, Instant::now()));
-                return None;
+                return false;
             }
             press @ (EventType::KeyPress(_) | EventType::ButtonPress(_)) => {
                 self.last_local = None; // a new key stops the old one repeating
@@ -214,15 +164,15 @@ impl State {
                 if self.last_local.is_some_and(|(l, _)| l == k) {
                     self.last_local = None;
                 }
-                return Some(ev);
+                return true;
             }
             EventType::ButtonRelease(b) if !self.release(EventType::ButtonPress(b)) => {
-                return Some(ev);
+                return true;
             }
             other => other,
         };
         self.send(out);
-        None // swallow locally
+        false // swallow locally
     }
 
     /// Forgets a held press; false if it wasn't sent to the client.
@@ -250,7 +200,7 @@ impl State {
             x: self.pos.0,
             y: self.pos.1,
         });
-        // No printing in here: a blocked console would stall the hook.
+        // No printing in here: a blocked console would stall input.
     }
 
     fn leave(&mut self) {
@@ -281,8 +231,8 @@ pub fn run() {
     if cfg.password.is_empty() {
         println!("No password set yet -- opening settings.");
         if crate::settings::run() {
-            // Start afresh: the settings window's event loop must not share
-            // a thread with the input hook (a message for it would end grab).
+            // Start afresh: a process gets only one window event loop, and on
+            // Windows it must not share a thread with the input hook.
             let exe = std::env::current_exe().expect("current exe");
             std::process::Command::new(exe).spawn().expect("restart");
             std::process::exit(0);
@@ -290,17 +240,14 @@ pub fn run() {
         return;
     }
 
-    // Physical pixels everywhere, so hook coordinates match screen metrics
-    // even with display scaling (125%, 150%, ...).
-    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    crate::tray::spawn();
+    platform::init();
 
     let listener = bind(cfg.port);
 
     // Advertise ourselves so clients can find us without an address. mDNS is
     // link-local multicast, so this never leaves the LAN.
     // `_mdns` must stay alive for as long as we want to be discoverable.
-    let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "kvm-server".into());
+    let name = platform::hostname();
     let _mdns = ServiceDaemon::new().expect("start mDNS");
     let info = ServiceInfo::new(
         SERVICE,
@@ -318,8 +265,9 @@ pub fn run() {
         cfg.port, cfg.edge
     );
 
-    // Network I/O happens off the hook thread: Windows silently removes a
-    // low-level hook whose callback is too slow.
+    // Network I/O happens off the input thread: Windows silently removes a
+    // low-level hook whose callback is too slow, and a stalled Linux input
+    // thread would freeze this machine's keyboard and mouse.
     let client = Client::default();
     let (tx, rx) = channel::<Msg>();
     {
@@ -331,7 +279,7 @@ pub fn run() {
         thread::spawn(move || accept(listener, password, tx));
     }
 
-    let state = RefCell::new(State {
+    platform::capture(State {
         tx,
         client,
         conn: 0,
@@ -345,10 +293,6 @@ pub fn run() {
         held: Vec::new(),
         last_local: None,
     });
-    // The hooks run on this thread only, so a RefCell is enough.
-    if let Err(e) = grab(move |ev| state.borrow_mut().on_event(ev)) {
-        eprintln!("grab failed: {e:?}");
-    }
 }
 
 /// Listens on all interfaces; `accept` drops anyone not on the private LAN.

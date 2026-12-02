@@ -1,0 +1,497 @@
+//! Linux input: keyboards and mice are read straight from /dev/input (evdev)
+//! and taken over exclusively, so every event comes here first. Whatever
+//! isn't forwarded is passed on to the desktop through a virtual device
+//! (/dev/uinput). This works the same under X11 and Wayland.
+//!
+//! The kernel reports how far the mouse moved, not where the cursor is, so the
+//! cursor position is estimated by adding up the movement, clamped to the
+//! screen. Pointer acceleration makes the estimate drift; pushing against the
+//! edge brings the two back in line, so crossing over may take a little more
+//! push than expected. Touchpads and tablets aren't taken over: they keep
+//! working here but aren't forwarded. Keys rdev has no name for (media keys,
+//! F13 and up) work here but aren't forwarded. Keyboard lights (Caps Lock)
+//! no longer follow this machine's state while kvm-server runs.
+
+use crate::server::{Rect, State};
+use evdev::uinput::VirtualDevice;
+use evdev::{
+    AttributeSet, Device, EventType as Ev, InputEvent, KeyCode as K, RelativeAxisCode as Rel,
+    SynchronizationCode,
+};
+use rdev::{Button, EventType, Key};
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Our virtual device's name, so we never take over our own output.
+const VIRTUAL: &str = "kvm-server passthrough";
+
+const SETUP: &str = "\
+kvm-server needs to read /dev/input/event* and write /dev/uinput. Either run it
+as root, or (better) let your user do both:
+  sudo usermod -aG input $USER
+  echo 'KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\", OPTIONS+=\"static_node=uinput\"' \\
+    | sudo tee /etc/udev/rules.d/60-kvm-uinput.rules
+  sudo modprobe uinput && sudo udevadm control --reload && sudo udevadm trigger
+then log out and back in. (Members of the input group can read every
+keystroke, so only add users you trust.)";
+
+/// Mouse buttons physically down, one bit per BTN_LEFT.. code.
+static BUTTONS: AtomicU8 = AtomicU8::new(0);
+
+type Open = Arc<Mutex<HashSet<PathBuf>>>;
+
+pub fn init() {
+    // Suspended (Ctrl+Z in its terminal), we'd hold the keyboard and mouse
+    // without passing anything on: no way to type `fg` again.
+    unsafe { libc::signal(libc::SIGTSTP, libc::SIG_IGN) };
+}
+
+pub fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "kvm-server".into())
+}
+
+/// The X11 (or XWayland) screen, which spans all monitors. Asked at most every
+/// 2 s: each ask opens an X connection, and this is called for every move.
+pub fn desktop() -> Rect {
+    thread_local!(static CACHE: Cell<Option<(Instant, Rect)>> = const { Cell::new(None) });
+    CACHE.with(|cache| {
+        if let Some((when, rect)) = cache.get()
+            && when.elapsed() < Duration::from_secs(2)
+        {
+            return rect;
+        }
+        let rect = match (rdev::display_size(), cache.get()) {
+            (Ok((w, h)), _) => Rect {
+                x: 0.0,
+                y: 0.0,
+                w: w.max(1) as f64,
+                h: h.max(1) as f64,
+            },
+            (Err(_), Some((_, last))) => last,
+            (Err(e), None) => {
+                eprintln!(
+                    "can't read the screen size ({e:?}): kvm-server needs an X11 or XWayland \
+                     display (is DISPLAY set?)"
+                );
+                std::process::exit(1);
+            }
+        };
+        cache.set(Some((Instant::now(), rect)));
+        rect
+    })
+}
+
+/// Monitors aren't told apart: the whole screen counts as one.
+pub fn monitor_at(_x: f64, _y: f64) -> Rect {
+    desktop()
+}
+
+/// Nothing to do: input is swallowed while forwarding, so the real cursor
+/// stays where it crossed over and comes back from there.
+pub fn set_cursor(_x: f64, _y: f64) {}
+
+pub fn primary_center() -> (f64, f64) {
+    let d = desktop();
+    (d.x + d.w / 2.0, d.y + d.h / 2.0)
+}
+
+pub fn button_down() -> bool {
+    BUTTONS.load(Ordering::Relaxed) != 0
+}
+
+/// Takes over the keyboards and mice and feeds their events to `state` on
+/// this thread, until the process exits. Exiting (or crashing) gives the
+/// devices back: the kernel drops the takeover when their files close.
+pub fn capture(state: State) {
+    // Make the way back out before taking anything over.
+    let out = virtual_device().unwrap_or_else(|e| {
+        eprintln!("can't create a virtual input device: {e}\n{SETUP}");
+        std::process::exit(1);
+    });
+    let (tx, rx) = channel();
+    let open = Open::default();
+    if scan(&tx, &open) == 0 {
+        eprintln!("found no keyboard or mouse I can read.\n{SETUP}");
+        std::process::exit(1);
+    }
+    // Pick up devices plugged in later (e.g. a Bluetooth mouse waking up).
+    thread::spawn(move || {
+        loop {
+            thread::sleep(Duration::from_secs(2));
+            scan(&tx, &open);
+        }
+    });
+
+    let cursor = primary_center();
+    let mut input = Input { state, out, cursor };
+    for batch in rx {
+        if let Err(e) = input.handle(batch) {
+            eprintln!("virtual input device failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// One device for everything passed through: every keyboard key, the mouse
+/// buttons, movement and wheels.
+fn virtual_device() -> std::io::Result<VirtualDevice> {
+    let keys: AttributeSet<K> = (1..0x100)
+        .chain(0x110..0x118) // BTN_LEFT..BTN_TASK
+        .chain(0x160..0x2ff) // more keys; skips joystick/tablet codes
+        .map(K)
+        .collect();
+    let axes: AttributeSet<Rel> = [
+        Rel::REL_X,
+        Rel::REL_Y,
+        Rel::REL_WHEEL,
+        Rel::REL_HWHEEL,
+        Rel::REL_WHEEL_HI_RES,
+        Rel::REL_HWHEEL_HI_RES,
+    ]
+    .into_iter()
+    .collect();
+    VirtualDevice::builder()?
+        .name(VIRTUAL)
+        .with_keys(&keys)?
+        .with_relative_axes(&axes)?
+        .build()
+}
+
+/// Takes over every keyboard and mouse not taken over yet; returns how many
+/// were.
+fn scan(tx: &Sender<Vec<InputEvent>>, open: &Open) -> usize {
+    let Ok(dir) = std::fs::read_dir("/dev/input") else {
+        return 0;
+    };
+    let mut taken = 0;
+    for path in dir.flatten().map(|entry| entry.path()) {
+        let is_event = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("event"));
+        if !is_event || open.lock().unwrap().contains(&path) {
+            continue;
+        }
+        let Ok(mut dev) = Device::open(&path) else {
+            continue;
+        };
+        if !wanted(&dev) {
+            continue;
+        }
+        // A key held while we take over (say, the Enter that started us)
+        // would have its release go to our virtual device, which never
+        // pressed it, and stay stuck down for the desktop. Wait it out.
+        let start = Instant::now();
+        while dev
+            .get_key_state()
+            .is_ok_and(|keys| keys.iter().next().is_some())
+            && start.elapsed() < Duration::from_secs(5)
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        if let Err(e) = dev.grab() {
+            eprintln!("can't take over {}: {e}", path.display());
+            continue;
+        }
+        println!("using {} ({})", dev.name().unwrap_or("?"), path.display());
+        open.lock().unwrap().insert(path.clone());
+        let (tx, open) = (tx.clone(), open.clone());
+        thread::spawn(move || {
+            // Each fetch is one or more complete reports.
+            while let Ok(events) = dev.fetch_events() {
+                if tx.send(events.collect()).is_err() {
+                    break;
+                }
+            }
+            open.lock().unwrap().remove(&path); // unplugged
+        });
+        taken += 1;
+    }
+    taken
+}
+
+/// Keyboards and mice, not touchpads, tablets, power buttons or ourselves.
+fn wanted(dev: &Device) -> bool {
+    let keyboard = dev
+        .supported_keys()
+        .is_some_and(|k| k.contains(K::KEY_A) && k.contains(K::KEY_SPACE));
+    let mouse = dev
+        .supported_relative_axes()
+        .is_some_and(|r| r.contains(Rel::REL_X) && r.contains(Rel::REL_Y));
+    dev.name() != Some(VIRTUAL) && (keyboard || mouse)
+}
+
+struct Input {
+    state: State,
+    out: VirtualDevice,
+    /// Estimated cursor position while this machine has control.
+    cursor: (f64, f64),
+}
+
+impl Input {
+    fn handle(&mut self, events: Vec<InputEvent>) -> std::io::Result<()> {
+        let mut report = Vec::new();
+        for ev in events {
+            if ev.event_type() != Ev::SYNCHRONIZATION {
+                report.push(ev);
+            } else if ev.code() == SynchronizationCode::SYN_REPORT.0 {
+                self.report(&report)?;
+                report.clear();
+            }
+        }
+        self.report(&report)
+    }
+
+    /// One report: everything a device saw at one moment.
+    fn report(&mut self, events: &[InputEvent]) -> std::io::Result<()> {
+        let mut pass = Vec::new();
+        let mut motion = Vec::new();
+        let (mut dx, mut dy) = (0.0, 0.0);
+        for &ev in events {
+            let value = ev.value();
+            let rdev = match (ev.event_type(), ev.code()) {
+                (Ev::KEY, code) => key_event(K(code), value),
+                (Ev::RELATIVE, code) if code == Rel::REL_X.0 => {
+                    dx += value as f64;
+                    motion.push(ev);
+                    continue;
+                }
+                (Ev::RELATIVE, code) if code == Rel::REL_Y.0 => {
+                    dy += value as f64;
+                    motion.push(ev);
+                    continue;
+                }
+                (Ev::RELATIVE, code) if code == Rel::REL_WHEEL.0 => Some(EventType::Wheel {
+                    delta_x: 0,
+                    delta_y: value.into(),
+                }),
+                (Ev::RELATIVE, code) if code == Rel::REL_HWHEEL.0 => Some(EventType::Wheel {
+                    delta_x: value.into(),
+                    delta_y: 0,
+                }),
+                _ => None,
+            };
+            let keep = match rdev {
+                Some(rdev) => self.state.on_event(rdev),
+                // Smooth-scroll steps, unnamed keys, scan codes: they go
+                // wherever input is going, but only this machine can use them.
+                None => !self.state.active,
+            };
+            if keep {
+                pass.push(ev);
+            }
+        }
+        // X and Y of one report make one move, so diagonals stay diagonal.
+        if !motion.is_empty() && self.mouse_move(dx, dy) {
+            pass.extend(motion);
+        }
+        if pass.is_empty() {
+            return Ok(());
+        }
+        self.out.emit(&pass)
+    }
+
+    /// Feeds a move to the state machine in the coordinates it expects.
+    fn mouse_move(&mut self, dx: f64, dy: f64) -> bool {
+        if self.state.active {
+            // As if the cursor were parked at the centre (see State::enter).
+            let (cx, cy) = self.state.center;
+            return self.state.on_event(EventType::MouseMove {
+                x: cx + dx,
+                y: cy + dy,
+            });
+        }
+        let d = desktop();
+        let x = (self.cursor.0 + dx).clamp(d.x, d.x + d.w - 1.0);
+        let y = (self.cursor.1 + dy).clamp(d.y, d.y + d.h - 1.0);
+        let keep = self.state.on_event(EventType::MouseMove { x, y });
+        if keep {
+            self.cursor = (x, y);
+        }
+        keep
+    }
+}
+
+/// A key or button event as rdev names it (value 0 = up, 1 = down, 2 = auto-
+/// repeat); None if rdev has no name for it.
+fn key_event(code: K, value: i32) -> Option<EventType> {
+    let down = value != 0;
+    if let Some(button) = button(code) {
+        let bit = 1 << (code.0 - K::BTN_LEFT.0);
+        if down {
+            BUTTONS.fetch_or(bit, Ordering::Relaxed);
+        } else {
+            BUTTONS.fetch_and(!bit, Ordering::Relaxed);
+        }
+        return Some(match down {
+            true => EventType::ButtonPress(button),
+            false => EventType::ButtonRelease(button),
+        });
+    }
+    let key = key(code)?;
+    Some(match down {
+        true => EventType::KeyPress(key),
+        false => EventType::KeyRelease(key),
+    })
+}
+
+/// Side buttons are numbered as Windows does (back = 1, forward = 2): that's
+/// what the client expects, whichever OS the server runs on.
+fn button(code: K) -> Option<Button> {
+    Some(match code {
+        K::BTN_LEFT => Button::Left,
+        K::BTN_RIGHT => Button::Right,
+        K::BTN_MIDDLE => Button::Middle,
+        K::BTN_SIDE => Button::Unknown(1),
+        K::BTN_EXTRA => Button::Unknown(2),
+        _ => return None,
+    })
+}
+
+fn key(code: K) -> Option<Key> {
+    use Key::*;
+    Some(match code {
+        K::KEY_ESC => Escape,
+        K::KEY_1 => Num1,
+        K::KEY_2 => Num2,
+        K::KEY_3 => Num3,
+        K::KEY_4 => Num4,
+        K::KEY_5 => Num5,
+        K::KEY_6 => Num6,
+        K::KEY_7 => Num7,
+        K::KEY_8 => Num8,
+        K::KEY_9 => Num9,
+        K::KEY_0 => Num0,
+        K::KEY_MINUS => Minus,
+        K::KEY_EQUAL => Equal,
+        K::KEY_BACKSPACE => Backspace,
+        K::KEY_TAB => Tab,
+        K::KEY_Q => KeyQ,
+        K::KEY_W => KeyW,
+        K::KEY_E => KeyE,
+        K::KEY_R => KeyR,
+        K::KEY_T => KeyT,
+        K::KEY_Y => KeyY,
+        K::KEY_U => KeyU,
+        K::KEY_I => KeyI,
+        K::KEY_O => KeyO,
+        K::KEY_P => KeyP,
+        K::KEY_LEFTBRACE => LeftBracket,
+        K::KEY_RIGHTBRACE => RightBracket,
+        K::KEY_ENTER => Return,
+        K::KEY_LEFTCTRL => ControlLeft,
+        K::KEY_A => KeyA,
+        K::KEY_S => KeyS,
+        K::KEY_D => KeyD,
+        K::KEY_F => KeyF,
+        K::KEY_G => KeyG,
+        K::KEY_H => KeyH,
+        K::KEY_J => KeyJ,
+        K::KEY_K => KeyK,
+        K::KEY_L => KeyL,
+        K::KEY_SEMICOLON => SemiColon,
+        K::KEY_APOSTROPHE => Quote,
+        K::KEY_GRAVE => BackQuote,
+        K::KEY_LEFTSHIFT => ShiftLeft,
+        K::KEY_BACKSLASH => BackSlash,
+        K::KEY_Z => KeyZ,
+        K::KEY_X => KeyX,
+        K::KEY_C => KeyC,
+        K::KEY_V => KeyV,
+        K::KEY_B => KeyB,
+        K::KEY_N => KeyN,
+        K::KEY_M => KeyM,
+        K::KEY_COMMA => Comma,
+        K::KEY_DOT => Dot,
+        K::KEY_SLASH => Slash,
+        K::KEY_RIGHTSHIFT => ShiftRight,
+        K::KEY_KPASTERISK => KpMultiply,
+        K::KEY_LEFTALT => Alt,
+        K::KEY_SPACE => Space,
+        K::KEY_CAPSLOCK => CapsLock,
+        K::KEY_F1 => F1,
+        K::KEY_F2 => F2,
+        K::KEY_F3 => F3,
+        K::KEY_F4 => F4,
+        K::KEY_F5 => F5,
+        K::KEY_F6 => F6,
+        K::KEY_F7 => F7,
+        K::KEY_F8 => F8,
+        K::KEY_F9 => F9,
+        K::KEY_F10 => F10,
+        K::KEY_F11 => F11,
+        K::KEY_F12 => F12,
+        K::KEY_NUMLOCK => NumLock,
+        K::KEY_SCROLLLOCK => ScrollLock,
+        K::KEY_KP7 => Kp7,
+        K::KEY_KP8 => Kp8,
+        K::KEY_KP9 => Kp9,
+        K::KEY_KPMINUS => KpMinus,
+        K::KEY_KP4 => Kp4,
+        K::KEY_KP5 => Kp5,
+        K::KEY_KP6 => Kp6,
+        K::KEY_KPPLUS => KpPlus,
+        K::KEY_KP1 => Kp1,
+        K::KEY_KP2 => Kp2,
+        K::KEY_KP3 => Kp3,
+        K::KEY_KP0 => Kp0,
+        K::KEY_KPDOT => KpDelete,
+        K::KEY_102ND => IntlBackslash,
+        K::KEY_KPENTER => KpReturn,
+        K::KEY_RIGHTCTRL => ControlRight,
+        K::KEY_KPSLASH => KpDivide,
+        K::KEY_RIGHTALT => AltGr,
+        K::KEY_HOME => Home,
+        K::KEY_UP => UpArrow,
+        K::KEY_PAGEUP => PageUp,
+        K::KEY_LEFT => LeftArrow,
+        K::KEY_RIGHT => RightArrow,
+        K::KEY_END => End,
+        K::KEY_DOWN => DownArrow,
+        K::KEY_PAGEDOWN => PageDown,
+        K::KEY_INSERT => Insert,
+        K::KEY_DELETE => Delete,
+        K::KEY_PAUSE => Pause,
+        K::KEY_LEFTMETA => MetaLeft,
+        K::KEY_RIGHTMETA => MetaRight,
+        K::KEY_SYSRQ | K::KEY_PRINT => PrintScreen,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_and_buttons() {
+        assert_eq!(key_event(K::KEY_A, 1), Some(EventType::KeyPress(Key::KeyA)));
+        assert_eq!(key_event(K::KEY_A, 2), Some(EventType::KeyPress(Key::KeyA)));
+        assert_eq!(
+            key_event(K::KEY_A, 0),
+            Some(EventType::KeyRelease(Key::KeyA))
+        );
+        assert_eq!(
+            key_event(K::KEY_SYSRQ, 1),
+            Some(EventType::KeyPress(Key::PrintScreen))
+        );
+        assert_eq!(key_event(K::KEY_F13, 1), None);
+
+        assert!(!button_down());
+        let side = key_event(K::BTN_SIDE, 1);
+        assert_eq!(side, Some(EventType::ButtonPress(Button::Unknown(1))));
+        assert!(button_down());
+        key_event(K::BTN_SIDE, 0);
+        assert!(!button_down());
+    }
+}

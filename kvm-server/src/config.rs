@@ -1,5 +1,6 @@
-//! Server settings, stored as JSON in `%APPDATA%\kvm\server.json`; the
-//! password goes in the system keyring instead.
+//! Server settings, stored as JSON in `%APPDATA%\kvm\server.json` on Windows
+//! and `~/.config/kvm/server.json` elsewhere; the password goes in the system
+//! keyring instead.
 
 use crate::secret;
 use serde::{Deserialize, Serialize};
@@ -74,6 +75,11 @@ impl Config {
 }
 
 fn path() -> PathBuf {
-    let appdata = std::env::var_os("APPDATA").expect("APPDATA is set on Windows");
-    PathBuf::from(appdata).join("kvm").join("server.json")
+    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    let base = var("APPDATA")
+        .or_else(|| var("XDG_CONFIG_HOME"))
+        .map(PathBuf::from)
+        .or_else(|| var("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("kvm").join("server.json")
 }

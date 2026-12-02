@@ -44,8 +44,8 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
-      # The server only does anything on Windows: publish both binaries so
-      # they can be tried without a local Windows toolchain.
+      # Publish Windows builds so they can be tried without a local Windows
+      # toolchain.
       - name: Build release binaries
         if: runner.os == 'Windows'
         run: cargo build --workspace --release --locked
