@@ -307,10 +307,10 @@ fn scan(tx: &Sender<Msg>, open: &Open) -> usize {
         if !is_event || open.lock().unwrap().contains(&path) {
             continue;
         }
-        let Ok(mut dev) = Device::open(&path) else {
+        let Ok(probe) = Device::open(&path) else {
             continue;
         };
-        if !wanted(&dev) {
+        if !wanted(&probe) {
             continue;
         }
         // A device that couldn't be taken over (another program holds it,
@@ -331,12 +331,19 @@ fn scan(tx: &Sender<Msg>, open: &Open) -> usize {
                 .is_ok_and(|keys| keys.iter().next().is_some())
         };
         let start = Instant::now();
-        while held(&dev) && start.elapsed() < Duration::from_secs(5) {
+        while held(&probe) && start.elapsed() < Duration::from_secs(5) {
             thread::sleep(Duration::from_millis(20));
         }
-        if held(&dev) {
+        if held(&probe) {
             continue; // still held: try again on the next scan
         }
+        // A fresh handle, grabbed at once: the probe's queue filled up while
+        // we waited (and may have overflowed), this one's holds next to
+        // nothing.
+        drop(probe);
+        let Ok(mut dev) = Device::open(&path) else {
+            continue;
+        };
         if let Err(e) = dev.grab() {
             eprintln!("can't take over {}: {e}", path.display());
             FAILED.lock().unwrap().insert(path, Instant::now());
