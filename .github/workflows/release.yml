@@ -1,0 +1,82 @@
+name: Release
+
+# Push a tag like v0.1.0 to build the binaries and publish a GitHub release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.os }})
+    strategy:
+      matrix:
+        include:
+          # The server only runs on Windows; the client runs on both.
+          - os: windows-latest
+            packages: -p kvm-server -p kvm-client
+            files: kvm-server kvm-client
+            suffix: windows-x86_64
+            ext: .exe
+          - os: ubuntu-latest
+            packages: -p kvm-client
+            files: kvm-client
+            suffix: linux-x86_64
+            ext: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@1.100
+
+      # rdev links against X11 (xlib, xinput) and XTest on Linux.
+      - name: Install X11 development libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxi-dev libxtst-dev
+
+      - name: Build
+        run: cargo build --release --locked ${{ matrix.packages }}
+
+      - name: Name binaries for the release
+        shell: bash
+        run: |
+          mkdir dist
+          for bin in ${{ matrix.files }}; do
+            cp "target/release/$bin${{ matrix.ext }}" "dist/$bin-${{ matrix.suffix }}${{ matrix.ext }}"
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.suffix }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" dist/*
+          --repo "$GITHUB_REPOSITORY"
+          --title "$GITHUB_REF_NAME"
+          --generate-notes
