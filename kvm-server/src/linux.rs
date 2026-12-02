@@ -21,7 +21,8 @@
 //! nothing is forwarded and control comes back here. This
 //! relies on the lock screen telling logind (GNOME, KDE and Cinnamon do;
 //! plain i3lock, slock and swaylock don't, so don't rely on those while
-//! kvm-server runs).
+//! kvm-server runs). X started with startx/xinit registers as a text console,
+//! so it never forwards: log in through a display manager.
 
 use crate::server::{Rect, State};
 use evdev::uinput::VirtualDevice;
@@ -323,6 +324,22 @@ fn scan(tx: &Sender<Msg>, open: &Open) -> usize {
         {
             continue;
         }
+        // Make the way back out first, so the desktop has picked it up by
+        // the time input starts arriving through it.
+        let twin = match twin(&probe) {
+            Ok(twin) => twin,
+            Err(e) => {
+                static ONCE: AtomicBool = AtomicBool::new(false);
+                let setup = if ONCE.swap(true, Ordering::Relaxed) {
+                    ""
+                } else {
+                    SETUP
+                };
+                eprintln!("can't create a virtual input device: {e}\n{setup}");
+                FAILED.lock().unwrap().insert(path, Instant::now());
+                continue;
+            }
+        };
         // A key held while we take over (say, the Enter that started us)
         // would have its release go to the twin, which never pressed it, and
         // stay stuck down for the desktop. Wait it out.
@@ -361,22 +378,6 @@ fn scan(tx: &Sender<Msg>, open: &Open) -> usize {
             }
             let _ = dev.set_nonblocking(false);
         }
-        let twin = match twin(&dev) {
-            Ok(twin) => twin,
-            Err(e) => {
-                // Without a way back out, give the device back at once.
-                let _ = dev.ungrab();
-                static ONCE: AtomicBool = AtomicBool::new(false);
-                let setup = if ONCE.swap(true, Ordering::Relaxed) {
-                    ""
-                } else {
-                    SETUP
-                };
-                eprintln!("can't create a virtual input device: {e}\n{setup}");
-                FAILED.lock().unwrap().insert(path, Instant::now());
-                continue;
-            }
-        };
         println!("using {} ({})", dev.name().unwrap_or("?"), path.display());
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let _ = tx.send(Msg::Added(id, twin));
