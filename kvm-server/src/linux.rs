@@ -15,10 +15,12 @@
 //! no longer follow this machine's state while kvm-server runs.
 //!
 //! Taking devices over puts us ahead of the lock screen, which Windows' hooks
-//! never are, so input is only forwarded while logind says this session is
-//! active and unlocked (GNOME, KDE and most lock screens report locking to
-//! logind). Locked, switched to a text console, or unable to tell: nothing is
-//! forwarded and control comes back here.
+//! never are, so input is only forwarded while logind says the graphical
+//! session is active and unlocked. Locked, switched to a text console, or
+//! unable to tell: nothing is forwarded and control comes back here. This
+//! relies on the lock screen telling logind (GNOME, KDE and Cinnamon do;
+//! plain i3lock, slock and swaylock don't, so don't rely on those while
+//! kvm-server runs).
 
 use crate::server::{Rect, State};
 use evdev::uinput::VirtualDevice;
@@ -29,9 +31,9 @@ use rdev::{Button, EventType, Key};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -70,8 +72,15 @@ enum Msg {
     Gone(usize),
 }
 
-/// True while this session is active and unlocked (see the top of the file).
+/// True while the graphical session is active and unlocked (see the top of
+/// the file), as last seen at UNLOCKED_AT (ms since START).
 static UNLOCKED: AtomicBool = AtomicBool::new(false);
+static UNLOCKED_AT: AtomicU64 = AtomicU64::new(0);
+static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn now_ms() -> u64 {
+    START.elapsed().as_millis() as u64
+}
 
 pub fn init() {
     // Suspended (Ctrl+Z in its terminal), we'd hold the keyboard and mouse
@@ -88,15 +97,18 @@ pub fn init() {
     });
 }
 
-/// May input be forwarded to the client right now?
+/// May input be forwarded to the client right now? Only on a fresh answer:
+/// a hung D-Bus must not leave an old "unlocked" standing.
 pub fn may_forward() -> bool {
-    UNLOCKED.load(Ordering::Relaxed)
+    let age = now_ms().saturating_sub(UNLOCKED_AT.load(Ordering::Relaxed));
+    UNLOCKED.load(Ordering::Relaxed) && age < 2000
 }
 
 /// Updates UNLOCKED, logging when the answer (or the reason) changes.
 fn watch_session(last: &mut Option<Result<bool, String>>) {
     let now = session_unlocked().map_err(|e| e.to_string());
     UNLOCKED.store(now == Ok(true), Ordering::Relaxed);
+    UNLOCKED_AT.store(now_ms(), Ordering::Relaxed);
     if last.as_ref() != Some(&now) {
         if let Err(e) = &now {
             eprintln!("can't tell whether this session is locked (logind: {e}); not forwarding");
@@ -106,21 +118,54 @@ fn watch_session(last: &mut Option<Result<bool, String>>) {
 }
 
 fn session_unlocked() -> zbus::Result<bool> {
-    let bus = zbus::blocking::Connection::system()?;
-    let get = |name: &str| -> zbus::Result<bool> {
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+    const LOGIN1: &str = "org.freedesktop.login1";
+    const SESSION: &str = "org.freedesktop.login1.Session";
+    let bus = zbus::blocking::connection::Builder::system()?
+        .method_timeout(Duration::from_secs(1))
+        .build()?;
+    let get = |path: &str, iface: &str, name: &str| -> zbus::Result<OwnedValue> {
         let reply = bus.call_method(
-            Some("org.freedesktop.login1"),
-            // logind's alias for the caller's session (or its user's
-            // graphical one, e.g. when started as a user service).
-            "/org/freedesktop/login1/session/auto",
+            Some(LOGIN1),
+            path,
             Some("org.freedesktop.DBus.Properties"),
             "Get",
-            &("org.freedesktop.login1.Session", name),
+            &(iface, name),
         )?;
-        let value: zbus::zvariant::OwnedValue = reply.body().deserialize()?;
-        Ok(bool::try_from(value)?)
+        reply.body().deserialize()
     };
-    Ok(get("Active")? && !get("LockedHint")?)
+    let graphical = |path: &str| -> zbus::Result<bool> {
+        let kind = String::try_from(get(path, SESSION, "Type")?)?;
+        Ok(kind == "x11" || kind == "wayland")
+    };
+
+    // The lock that matters is the graphical session's. Our own session is
+    // it when started from the desktop; started over SSH or from a service,
+    // it's the user's display session instead.
+    let auto = "/org/freedesktop/login1/session/auto";
+    let session: String = if graphical(auto).unwrap_or(false) {
+        auto.into()
+    } else {
+        let uid = unsafe { libc::getuid() };
+        let user: OwnedObjectPath = bus
+            .call_method(
+                Some(LOGIN1),
+                "/org/freedesktop/login1",
+                Some("org.freedesktop.login1.Manager"),
+                "GetUser",
+                &uid,
+            )?
+            .body()
+            .deserialize()?;
+        let display = get(user.as_str(), "org.freedesktop.login1.User", "Display")?;
+        let (_id, path) = <(String, OwnedObjectPath)>::try_from(display)?;
+        if !graphical(path.as_str())? {
+            return Err(zbus::Error::Failure("no graphical session".into()));
+        }
+        path.as_str().into()
+    };
+    let flag = |name| -> zbus::Result<bool> { Ok(bool::try_from(get(&session, SESSION, name)?)?) };
+    Ok(flag("Active")? && !flag("LockedHint")?)
 }
 
 pub fn hostname() -> String {
@@ -203,6 +248,7 @@ pub fn capture(state: State) {
         twins: HashMap::new(),
         cursor: primary_center(),
         nudged: Instant::now(),
+        forwarded: Instant::now(),
     };
     loop {
         let result = match rx.recv_timeout(Duration::from_secs(1)) {
@@ -338,6 +384,8 @@ struct Input {
     cursor: (f64, f64),
     /// Last keep_awake nudge.
     nudged: Instant,
+    /// Last time input went to the client.
+    forwarded: Instant,
 }
 
 impl Input {
@@ -397,6 +445,9 @@ impl Input {
         if !motion.is_empty() && self.mouse_move(dx, dy) {
             pass.extend(motion);
         }
+        if self.state.active {
+            self.forwarded = Instant::now();
+        }
         match self.twins.get_mut(&id) {
             Some(twin) if !pass.is_empty() => twin.out.emit(&pass),
             _ => Ok(()),
@@ -405,9 +456,12 @@ impl Input {
 
     /// While forwarding, the desktop here sees no input at all, so it would
     /// blank, lock (which ends forwarding) or suspend. Every 30 s, nudge the
-    /// cursor a pixel and back, which counts as activity everywhere.
+    /// cursor a pixel and back, which counts as activity everywhere. Only
+    /// while someone is actually using the client: walk away (or lose the
+    /// client) and this machine idles out and locks as usual.
     fn keep_awake(&mut self) -> std::io::Result<()> {
-        if !self.state.active || self.nudged.elapsed() < Duration::from_secs(30) {
+        let in_use = self.state.active && self.forwarded.elapsed() < Duration::from_secs(60);
+        if !in_use || self.nudged.elapsed() < Duration::from_secs(30) {
             return Ok(());
         }
         self.nudged = Instant::now();
