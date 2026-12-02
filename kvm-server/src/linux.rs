@@ -1,7 +1,9 @@
 //! Linux input: keyboards and mice are read straight from /dev/input (evdev)
 //! and taken over exclusively, so every event comes here first. Whatever
-//! isn't forwarded is passed on to the desktop through a virtual device
-//! (/dev/uinput). This works the same under X11 and Wayland.
+//! isn't forwarded is passed on to the desktop through a virtual twin of each
+//! device (/dev/uinput), with the same ids and properties so the desktop
+//! treats it the same (e.g. touchpad disable-while-typing, TrackPoint
+//! scrolling). This works the same under X11 and Wayland.
 //!
 //! The kernel reports how far the mouse moved, not where the cursor is, so the
 //! cursor position is estimated by adding up the movement, clamped to the
@@ -21,21 +23,20 @@
 use crate::server::{Rect, State};
 use evdev::uinput::VirtualDevice;
 use evdev::{
-    AttributeSet, Device, EventType as Ev, InputEvent, KeyCode as K, RelativeAxisCode as Rel,
-    SynchronizationCode,
+    Device, EventType as Ev, InputEvent, KeyCode as K, RelativeAxisCode as Rel, SynchronizationCode,
 };
 use rdev::{Button, EventType, Key};
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Our virtual device's name, so we never take over our own output.
-const VIRTUAL: &str = "kvm-server passthrough";
+/// Our virtual devices' names start with this, so we never take them over.
+const PREFIX: &str = "kvm-server: ";
 
 const SETUP: &str = "\
 kvm-server needs to read /dev/input/event* and write /dev/uinput. Either run it
@@ -51,6 +52,23 @@ keystroke, so only add users you trust.)";
 static BUTTONS: AtomicU8 = AtomicU8::new(0);
 
 type Open = Arc<Mutex<HashSet<PathBuf>>>;
+
+/// A virtual device standing in for a taken-over one.
+struct Twin {
+    out: VirtualDevice,
+    /// Has REL_Y, so it can nudge the cursor (see keep_awake).
+    mouse: bool,
+}
+
+/// From the device threads to the input thread.
+enum Msg {
+    /// A device was taken over; its events go back out through this twin.
+    Added(usize, Twin),
+    /// One or more complete reports from a device.
+    Events(usize, Vec<InputEvent>),
+    /// The device went away.
+    Gone(usize),
+}
 
 /// True while this session is active and unlocked (see the top of the file).
 static UNLOCKED: AtomicBool = AtomicBool::new(false);
@@ -166,15 +184,10 @@ pub fn button_down() -> bool {
 /// this thread, until the process exits. Exiting (or crashing) gives the
 /// devices back: the kernel drops the takeover when their files close.
 pub fn capture(state: State) {
-    // Make the way back out before taking anything over.
-    let out = virtual_device().unwrap_or_else(|e| {
-        eprintln!("can't create a virtual input device: {e}\n{SETUP}");
-        std::process::exit(1);
-    });
     let (tx, rx) = channel();
     let open = Open::default();
     if scan(&tx, &open) == 0 {
-        eprintln!("found no keyboard or mouse I can read.\n{SETUP}");
+        eprintln!("found no keyboard or mouse I can take over.\n{SETUP}");
         std::process::exit(1);
     }
     // Pick up devices plugged in later (e.g. a Bluetooth mouse waking up).
@@ -185,44 +198,60 @@ pub fn capture(state: State) {
         }
     });
 
-    let cursor = primary_center();
-    let mut input = Input { state, out, cursor };
-    for batch in rx {
-        if let Err(e) = input.handle(batch) {
+    let mut input = Input {
+        state,
+        twins: HashMap::new(),
+        cursor: primary_center(),
+        nudged: Instant::now(),
+    };
+    loop {
+        let result = match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(Msg::Added(id, twin)) => {
+                input.twins.insert(id, twin);
+                Ok(())
+            }
+            Ok(Msg::Events(id, events)) => input.handle(id, events),
+            Ok(Msg::Gone(id)) => {
+                input.twins.remove(&id);
+                Ok(())
+            }
+            Err(RecvTimeoutError::Timeout) => Ok(()),
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        if let Err(e) = result.and_then(|()| input.keep_awake()) {
             eprintln!("virtual input device failed: {e}");
             std::process::exit(1);
         }
     }
 }
 
-/// One device for everything passed through: every keyboard key, the mouse
-/// buttons, movement and wheels.
-fn virtual_device() -> std::io::Result<VirtualDevice> {
-    let keys: AttributeSet<K> = (1..0x100)
-        .chain(0x110..0x118) // BTN_LEFT..BTN_TASK
-        .chain(0x160..0x2ff) // more keys; skips joystick/tablet codes
-        .map(K)
+/// A virtual device that looks like `dev` to the desktop.
+fn twin(dev: &Device) -> std::io::Result<Twin> {
+    let name: String = format!("{PREFIX}{}", dev.name().unwrap_or("input"))
+        .chars()
+        .take(70) // the kernel allows 80 bytes
         .collect();
-    let axes: AttributeSet<Rel> = [
-        Rel::REL_X,
-        Rel::REL_Y,
-        Rel::REL_WHEEL,
-        Rel::REL_HWHEEL,
-        Rel::REL_WHEEL_HI_RES,
-        Rel::REL_HWHEEL_HI_RES,
-    ]
-    .into_iter()
-    .collect();
-    VirtualDevice::builder()?
-        .name(VIRTUAL)
-        .with_keys(&keys)?
-        .with_relative_axes(&axes)?
-        .build()
+    let mut twin = VirtualDevice::builder()?
+        .name(&name)
+        .input_id(dev.input_id())
+        .with_properties(dev.properties())?;
+    if let Some(keys) = dev.supported_keys() {
+        twin = twin.with_keys(keys)?;
+    }
+    let axes = dev.supported_relative_axes();
+    if let Some(axes) = axes {
+        twin = twin.with_relative_axes(axes)?;
+    }
+    Ok(Twin {
+        out: twin.build()?,
+        mouse: axes.is_some_and(|a| a.contains(Rel::REL_Y)),
+    })
 }
 
 /// Takes over every keyboard and mouse not taken over yet; returns how many
 /// were.
-fn scan(tx: &Sender<Vec<InputEvent>>, open: &Open) -> usize {
+fn scan(tx: &Sender<Msg>, open: &Open) -> usize {
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
     let Ok(dir) = std::fs::read_dir("/dev/input") else {
         return 0;
     };
@@ -241,9 +270,17 @@ fn scan(tx: &Sender<Vec<InputEvent>>, open: &Open) -> usize {
         if !wanted(&dev) {
             continue;
         }
+        // Make the way back out before taking anything over.
+        let twin = match twin(&dev) {
+            Ok(twin) => twin,
+            Err(e) => {
+                eprintln!("can't create a virtual input device: {e}\n{SETUP}");
+                continue;
+            }
+        };
         // A key held while we take over (say, the Enter that started us)
-        // would have its release go to our virtual device, which never
-        // pressed it, and stay stuck down for the desktop. Wait it out.
+        // would have its release go to the twin, which never pressed it, and
+        // stay stuck down for the desktop. Wait it out.
         let start = Instant::now();
         while dev
             .get_key_state()
@@ -257,23 +294,32 @@ fn scan(tx: &Sender<Vec<InputEvent>>, open: &Open) -> usize {
             continue;
         }
         println!("using {} ({})", dev.name().unwrap_or("?"), path.display());
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let _ = tx.send(Msg::Added(id, twin));
         open.lock().unwrap().insert(path.clone());
         let (tx, open) = (tx.clone(), open.clone());
         thread::spawn(move || {
             // Each fetch is one or more complete reports.
             while let Ok(events) = dev.fetch_events() {
-                if tx.send(events.collect()).is_err() {
-                    break;
+                if tx.send(Msg::Events(id, events.collect())).is_err() {
+                    return;
                 }
             }
-            open.lock().unwrap().remove(&path); // unplugged
+            // Unplugged. Whatever it still held down never gets a release
+            // from the kernel: release it ourselves, wherever it went.
+            let held = dev.cached_state().key_vals();
+            let releases = held.iter().flat_map(|keys| keys.iter());
+            let releases = releases.map(|k| InputEvent::new(Ev::KEY.0, k.0, 0));
+            let _ = tx.send(Msg::Events(id, releases.collect()));
+            let _ = tx.send(Msg::Gone(id));
+            open.lock().unwrap().remove(&path);
         });
         taken += 1;
     }
     taken
 }
 
-/// Keyboards and mice, not touchpads, tablets, power buttons or ourselves.
+/// Keyboards and mice, not touchpads, tablets, power buttons or our twins.
 fn wanted(dev: &Device) -> bool {
     let keyboard = dev
         .supported_keys()
@@ -281,32 +327,35 @@ fn wanted(dev: &Device) -> bool {
     let mouse = dev
         .supported_relative_axes()
         .is_some_and(|r| r.contains(Rel::REL_X) && r.contains(Rel::REL_Y));
-    dev.name() != Some(VIRTUAL) && (keyboard || mouse)
+    !dev.name().unwrap_or("").starts_with(PREFIX) && (keyboard || mouse)
 }
 
 struct Input {
     state: State,
-    out: VirtualDevice,
+    /// Each taken-over device's virtual twin, by device id.
+    twins: HashMap<usize, Twin>,
     /// Estimated cursor position while this machine has control.
     cursor: (f64, f64),
+    /// Last keep_awake nudge.
+    nudged: Instant,
 }
 
 impl Input {
-    fn handle(&mut self, events: Vec<InputEvent>) -> std::io::Result<()> {
+    fn handle(&mut self, id: usize, events: Vec<InputEvent>) -> std::io::Result<()> {
         let mut report = Vec::new();
         for ev in events {
             if ev.event_type() != Ev::SYNCHRONIZATION {
                 report.push(ev);
             } else if ev.code() == SynchronizationCode::SYN_REPORT.0 {
-                self.report(&report)?;
+                self.report(id, &report)?;
                 report.clear();
             }
         }
-        self.report(&report)
+        self.report(id, &report)
     }
 
     /// One report: everything a device saw at one moment.
-    fn report(&mut self, events: &[InputEvent]) -> std::io::Result<()> {
+    fn report(&mut self, id: usize, events: &[InputEvent]) -> std::io::Result<()> {
         let mut pass = Vec::new();
         let mut motion = Vec::new();
         let (mut dx, mut dy) = (0.0, 0.0);
@@ -348,10 +397,26 @@ impl Input {
         if !motion.is_empty() && self.mouse_move(dx, dy) {
             pass.extend(motion);
         }
-        if pass.is_empty() {
+        match self.twins.get_mut(&id) {
+            Some(twin) if !pass.is_empty() => twin.out.emit(&pass),
+            _ => Ok(()),
+        }
+    }
+
+    /// While forwarding, the desktop here sees no input at all, so it would
+    /// blank, lock (which ends forwarding) or suspend. Every 30 s, nudge the
+    /// cursor a pixel and back, which counts as activity everywhere.
+    fn keep_awake(&mut self) -> std::io::Result<()> {
+        if !self.state.active || self.nudged.elapsed() < Duration::from_secs(30) {
             return Ok(());
         }
-        self.out.emit(&pass)
+        self.nudged = Instant::now();
+        let Some(mouse) = self.twins.values_mut().find(|twin| twin.mouse) else {
+            return Ok(()); // no mouse taken over
+        };
+        let y = |v| InputEvent::new(Ev::RELATIVE.0, Rel::REL_Y.0, v);
+        mouse.out.emit(&[y(-1)])?;
+        mouse.out.emit(&[y(1)])
     }
 
     /// Feeds a move to the state machine in the coordinates it expects.
@@ -500,7 +565,7 @@ fn key(code: K) -> Option<Key> {
         K::KEY_KP0 => Kp0,
         K::KEY_KPDOT => KpDelete,
         K::KEY_102ND => IntlBackslash,
-        K::KEY_KPENTER => KpReturn,
+        K::KEY_KPENTER => Return, // rdev can't type KpReturn on Windows
         K::KEY_RIGHTCTRL => ControlRight,
         K::KEY_KPSLASH => KpDivide,
         K::KEY_RIGHTALT => AltGr,
@@ -516,7 +581,7 @@ fn key(code: K) -> Option<Key> {
         K::KEY_DELETE => Delete,
         K::KEY_PAUSE => Pause,
         K::KEY_LEFTMETA => MetaLeft,
-        K::KEY_RIGHTMETA => MetaRight,
+        K::KEY_RIGHTMETA => MetaLeft, // nor MetaRight anywhere
         K::KEY_SYSRQ | K::KEY_PRINT => PrintScreen,
         _ => return None,
     })

@@ -235,9 +235,20 @@ pub fn run() {
         if crate::settings::run() {
             // Start afresh: a process gets only one window event loop, and on
             // Windows it must not share a thread with the input hook.
-            let exe = std::env::current_exe().expect("current exe");
-            std::process::Command::new(exe).spawn().expect("restart");
-            std::process::exit(0);
+            let mut again = std::process::Command::new(std::env::current_exe().expect("exe"));
+            // On Unix, become the new process, so it stays in the foreground
+            // of the terminal (where Ctrl+C reaches it).
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                eprintln!("restart failed: {}", again.exec());
+                std::process::exit(1);
+            }
+            #[cfg(not(unix))]
+            {
+                again.spawn().expect("restart");
+                std::process::exit(0);
+            }
         }
         return;
     }
