@@ -11,6 +11,12 @@
 //! working here but aren't forwarded. Keys rdev has no name for (media keys,
 //! F13 and up) work here but aren't forwarded. Keyboard lights (Caps Lock)
 //! no longer follow this machine's state while kvm-server runs.
+//!
+//! Taking devices over puts us ahead of the lock screen, which Windows' hooks
+//! never are, so input is only forwarded while logind says this session is
+//! active and unlocked (GNOME, KDE and most lock screens report locking to
+//! logind). Locked, switched to a text console, or unable to tell: nothing is
+//! forwarded and control comes back here.
 
 use crate::server::{Rect, State};
 use evdev::uinput::VirtualDevice;
@@ -22,7 +28,7 @@ use rdev::{Button, EventType, Key};
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -46,10 +52,57 @@ static BUTTONS: AtomicU8 = AtomicU8::new(0);
 
 type Open = Arc<Mutex<HashSet<PathBuf>>>;
 
+/// True while this session is active and unlocked (see the top of the file).
+static UNLOCKED: AtomicBool = AtomicBool::new(false);
+
 pub fn init() {
     // Suspended (Ctrl+Z in its terminal), we'd hold the keyboard and mouse
     // without passing anything on: no way to type `fg` again.
     unsafe { libc::signal(libc::SIGTSTP, libc::SIG_IGN) };
+    // Ask logind off the input thread, so a slow D-Bus never stalls input.
+    let mut last = None;
+    watch_session(&mut last);
+    thread::spawn(move || {
+        loop {
+            thread::sleep(Duration::from_millis(500));
+            watch_session(&mut last);
+        }
+    });
+}
+
+/// May input be forwarded to the client right now?
+pub fn may_forward() -> bool {
+    UNLOCKED.load(Ordering::Relaxed)
+}
+
+/// Updates UNLOCKED, logging when the answer (or the reason) changes.
+fn watch_session(last: &mut Option<Result<bool, String>>) {
+    let now = session_unlocked().map_err(|e| e.to_string());
+    UNLOCKED.store(now == Ok(true), Ordering::Relaxed);
+    if last.as_ref() != Some(&now) {
+        if let Err(e) = &now {
+            eprintln!("can't tell whether this session is locked (logind: {e}); not forwarding");
+        }
+        *last = Some(now);
+    }
+}
+
+fn session_unlocked() -> zbus::Result<bool> {
+    let bus = zbus::blocking::Connection::system()?;
+    let get = |name: &str| -> zbus::Result<bool> {
+        let reply = bus.call_method(
+            Some("org.freedesktop.login1"),
+            // logind's alias for the caller's session (or its user's
+            // graphical one, e.g. when started as a user service).
+            "/org/freedesktop/login1/session/auto",
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.freedesktop.login1.Session", name),
+        )?;
+        let value: zbus::zvariant::OwnedValue = reply.body().deserialize()?;
+        Ok(bool::try_from(value)?)
+    };
+    Ok(get("Active")? && !get("LockedHint")?)
 }
 
 pub fn hostname() -> String {

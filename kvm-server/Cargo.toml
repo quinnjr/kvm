@@ -27,3 +27,4 @@ tray-icon.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev.workspace = true
 libc.workspace = true
+zbus.workspace = true

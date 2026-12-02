@@ -2479,6 +2479,7 @@ dependencies = [
  "sha2",
  "tray-icon",
  "winapi",
+ "zbus",
 ]
 
 [[package]]

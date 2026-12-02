@@ -18,6 +18,11 @@ pub fn init() {
     crate::tray::spawn();
 }
 
+/// The hooks see nothing while Windows is locked, so there's nothing to check.
+pub fn may_forward() -> bool {
+    true
+}
+
 pub fn hostname() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "kvm-server".into())
 }

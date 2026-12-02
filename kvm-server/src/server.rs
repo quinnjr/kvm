@@ -76,11 +76,13 @@ impl State {
     /// swallow it (it was forwarded, or is part of a crossing).
     pub fn on_event(&mut self, ev: EventType) -> bool {
         let client = *self.client.lock().unwrap();
+        let allowed = platform::may_forward();
         match client {
             Some((id, size)) if !self.active => (self.conn, self.remote) = (id, size),
-            Some((id, _)) if id == self.conn => {}
+            Some((id, _)) if id == self.conn && allowed => {}
             _ if self.active => {
-                // The client we were controlling went away (or was replaced).
+                // The client we were controlling went away (or was replaced),
+                // or this machine got locked.
                 self.leave();
                 // Only releases belong here: a click or key meant for the
                 // client must not land on whatever sits at the edge.
@@ -103,7 +105,7 @@ impl State {
                     };
                     // Never cross mid-drag: the drop would land here, at the
                     // parked cursor position.
-                    if hit && !button_down() {
+                    if hit && !button_down() && allowed {
                         self.enter(x, y);
                         return false;
                     }
