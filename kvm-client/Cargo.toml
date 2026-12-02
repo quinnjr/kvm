@@ -1,0 +1,22 @@
+[package]
+name = "kvm-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rdev.workspace = true
+serde_json.workspace = true
+mdns-sd.workspace = true
+eframe.workspace = true
+serde.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+chacha20poly1305.workspace = true
+getrandom.workspace = true
+keyring.workspace = true
+keyring-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winapi.workspace = true
+tray-icon.workspace = true
