@@ -88,8 +88,12 @@ fn now_ms() -> u64 {
 
 pub fn init() {
     // Suspended (Ctrl+Z in its terminal), we'd hold the keyboard and mouse
-    // without passing anything on: no way to type `fg` again.
-    unsafe { libc::signal(libc::SIGTSTP, libc::SIG_IGN) };
+    // without passing anything on: no way to type `fg` again. Same for a
+    // background job stopped for writing to the terminal.
+    unsafe {
+        libc::signal(libc::SIGTSTP, libc::SIG_IGN);
+        libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+    }
     // Ask logind off the input thread, so a slow D-Bus never stalls input.
     let mut last = None;
     watch_session(&mut last);

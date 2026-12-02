@@ -12,8 +12,8 @@
 //! relay the handshake to the real server (it would be dialling another IP).
 //!
 //! Then the server sends one line per event: hex(ChaCha20-Poly1305(json
-//! rdev::EventType)), or an encrypted empty string as a heartbeat every 2 s
-//! when idle. The key is HMAC(password, "session", bound hello, server-nonce),
+//! rdev::EventType, space-padded to a multiple of 64 bytes)), or an encrypted
+//! blank as a heartbeat every 2 s when idle. The key is HMAC(password, "session", bound hello, server-nonce),
 //! unique to the connection; the nonce is the line number. So events can't be
 //! read, and lines can't be forged, replayed, reordered or moved into another
 //! connection.
@@ -126,10 +126,14 @@ impl Session {
     #[allow(dead_code)] // server side only
     /// The next line to send for `json` (empty for a heartbeat), with newline.
     pub fn seal(&mut self, json: &str) -> String {
+        // Padded with spaces to a multiple of PAD bytes, so a line's length
+        // doesn't tell which key it is (JSON ignores trailing spaces).
+        let mut padded = json.to_string();
+        padded.extend(std::iter::repeat_n(' ', PAD - json.len() % PAD));
         let nonce = self.nonce();
         let sealed = self
             .cipher
-            .encrypt(&nonce, json.as_bytes())
+            .encrypt(&nonce, padded.as_bytes())
             .expect("event fits in a ChaCha20-Poly1305 message");
         format!("{}\n", hex(&sealed))
     }
@@ -141,9 +145,13 @@ impl Session {
         let sealed = unhex(line)?;
         let nonce = self.nonce();
         let json = self.cipher.decrypt(&nonce, sealed.as_slice()).ok()?;
-        String::from_utf8(json).ok()
+        let json = String::from_utf8(json).ok()?;
+        Some(json.trim_end_matches(' ').to_string())
     }
 }
+
+/// Sealed events are padded to a multiple of this many bytes (see seal).
+const PAD: usize = 64;
 
 fn mac(key: &[u8], parts: &[&str]) -> Hmac<Sha256> {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes any key");
@@ -199,6 +207,13 @@ mod tests {
         assert!(!l1.contains("x"), "event must not be readable: {l1}");
         assert_eq!(rx.open(l1).as_deref(), Some("{\"x\":1}"));
         assert_eq!(rx.open(l2).as_deref(), Some("")); // heartbeat
+        // Every key looks the same on the wire.
+        let lens: Vec<usize> = ["KeyA", "Backspace", "Space"]
+            .map(|k| tx.seal(&format!("{{\"KeyPress\":\"{k}\"}}")).len())
+            .into_iter()
+            .chain([tx.seal("").len()])
+            .collect();
+        assert!(lens.iter().all(|&l| l == lens[0]), "{lens:?}");
         assert_eq!(rx.open(l1), None); // replay
         let mut other = Session::new("pw", "1 1 a", "c"); // another connection
         assert_eq!(other.open(l1), None);
