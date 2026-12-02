@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # The workspace's rust-version (MSRV).
+      - uses: dtolnay/rust-toolchain@1.100
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      # rdev links against X11 (xlib, xinput) and XTest on Linux.
+      - name: Install X11 development libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxi-dev libxtst-dev
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      # The server only does anything on Windows: publish both binaries so
+      # they can be tried without a local Windows toolchain.
+      - name: Build release binaries
+        if: runner.os == 'Windows'
+        run: cargo build --workspace --release --locked
+
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Windows'
+        with:
+          name: kvm-windows
+          path: |
+            target/release/kvm-server.exe
+            target/release/kvm-client.exe
+          if-no-files-found: error
