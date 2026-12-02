@@ -15,9 +15,10 @@
 //! no longer follow this machine's state while kvm-server runs.
 //!
 //! Taking devices over puts us ahead of the lock screen, which Windows' hooks
-//! never are, so input is only forwarded while logind says the graphical
-//! session is active and unlocked. Locked, switched to a text console, or
-//! unable to tell: nothing is forwarded and control comes back here. This
+//! never are, so input is only forwarded while logind says the session in
+//! front of this machine's screen (seat0) is ours, graphical and unlocked.
+//! Locked, switched to a text console or another user, or unable to tell:
+//! nothing is forwarded and control comes back here. This
 //! relies on the lock screen telling logind (GNOME, KDE and Cinnamon do;
 //! plain i3lock, slock and swaylock don't, so don't rely on those while
 //! kvm-server runs).
@@ -41,8 +42,8 @@ use std::time::{Duration, Instant};
 const PREFIX: &str = "kvm-server: ";
 
 const SETUP: &str = "\
-kvm-server needs to read /dev/input/event* and write /dev/uinput. Either run it
-as root, or (better) let your user do both:
+kvm-server needs to read /dev/input/event* and write /dev/uinput. Run it as the
+user logged in at the screen (not root), and let that user do both:
   sudo usermod -aG input $USER
   echo 'KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\", OPTIONS+=\"static_node=uinput\"' \\
     | sudo tee /etc/udev/rules.d/60-kvm-uinput.rules
@@ -114,22 +115,24 @@ fn watch_session(last: &mut Option<Result<bool, String>>) {
     UNLOCKED_AT.store(now_ms(), Ordering::Relaxed);
     if last.as_ref() != Some(&now) {
         if let Err(e) = &now {
-            eprintln!("can't tell whether this session is locked (logind: {e}); not forwarding");
+            eprintln!("not forwarding: {e}");
         }
         *last = Some(now);
     }
 }
 
+/// Is the session in front of the physical seat (whose keyboard and mouse
+/// we hold) ours, graphical and unlocked? Remote sessions (SSH, xrdp) and
+/// other users' sessions don't count, whichever one started us.
 fn session_unlocked() -> zbus::Result<bool> {
     use zbus::zvariant::{OwnedObjectPath, OwnedValue};
-    const LOGIN1: &str = "org.freedesktop.login1";
     const SESSION: &str = "org.freedesktop.login1.Session";
     let bus = zbus::blocking::connection::Builder::system()?
         .method_timeout(Duration::from_secs(1))
         .build()?;
     let get = |path: &str, iface: &str, name: &str| -> zbus::Result<OwnedValue> {
         let reply = bus.call_method(
-            Some(LOGIN1),
+            Some("org.freedesktop.login1"),
             path,
             Some("org.freedesktop.DBus.Properties"),
             "Get",
@@ -137,38 +140,24 @@ fn session_unlocked() -> zbus::Result<bool> {
         )?;
         reply.body().deserialize()
     };
-    let graphical = |path: &str| -> zbus::Result<bool> {
-        let kind = String::try_from(get(path, SESSION, "Type")?)?;
-        Ok(kind == "x11" || kind == "wayland")
-    };
+    let no = |why: &str| Err(zbus::Error::Failure(why.into()));
 
-    // The lock that matters is the graphical session's. Our own session is
-    // it when started from the desktop; started over SSH or from a service,
-    // it's the user's display session instead.
-    let auto = "/org/freedesktop/login1/session/auto";
-    let session: String = if graphical(auto).unwrap_or(false) {
-        auto.into()
-    } else {
-        let uid = unsafe { libc::getuid() };
-        let user: OwnedObjectPath = bus
-            .call_method(
-                Some(LOGIN1),
-                "/org/freedesktop/login1",
-                Some("org.freedesktop.login1.Manager"),
-                "GetUser",
-                &uid,
-            )?
-            .body()
-            .deserialize()?;
-        let display = get(user.as_str(), "org.freedesktop.login1.User", "Display")?;
-        let (_id, path) = <(String, OwnedObjectPath)>::try_from(display)?;
-        if !graphical(path.as_str())? {
-            return Err(zbus::Error::Failure("no graphical session".into()));
-        }
-        path.as_str().into()
-    };
-    let flag = |name| -> zbus::Result<bool> { Ok(bool::try_from(get(&session, SESSION, name)?)?) };
-    Ok(flag("Active")? && !flag("LockedHint")?)
+    let seat = "/org/freedesktop/login1/seat/seat0";
+    let active = get(seat, "org.freedesktop.login1.Seat", "ActiveSession")?;
+    let (id, session) = <(String, OwnedObjectPath)>::try_from(active)?;
+    if id.is_empty() {
+        return no("no session at the screen");
+    }
+    let session = session.as_str();
+    let (uid, _) = <(u32, OwnedObjectPath)>::try_from(get(session, SESSION, "User")?)?;
+    if uid != unsafe { libc::getuid() } {
+        return no("someone else's session is at the screen");
+    }
+    let kind = String::try_from(get(session, SESSION, "Type")?)?;
+    if kind != "x11" && kind != "wayland" {
+        return no("the screen isn't showing a graphical session");
+    }
+    Ok(!bool::try_from(get(session, SESSION, "LockedHint")?)?)
 }
 
 pub fn hostname() -> String {

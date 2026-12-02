@@ -147,6 +147,9 @@ fn replay_lines(
     held: &mut Vec<EventType>,
 ) -> Result<()> {
     let mut line = String::new();
+    // Event contents are never logged: they're keystrokes, maybe a password
+    // typed at a lock screen (which is also when replaying tends to fail).
+    let mut warned = false;
     while proto::read_line(&mut reader, &mut line)? {
         let json = session
             .open(&line)
@@ -157,8 +160,10 @@ fn replay_lines(
         let ev = match serde_json::from_str::<EventType>(&json).map(native) {
             Ok(Some(ev)) => ev,
             Ok(None) => continue, // no equivalent on this platform
-            Err(e) => {
-                eprintln!("bad event {json:?}: {e}");
+            Err(_) => {
+                if !std::mem::replace(&mut warned, true) {
+                    eprintln!("can't read an event from the server (different versions?)");
+                }
                 continue;
             }
         };
@@ -175,8 +180,8 @@ fn replay_lines(
             EventType::ButtonRelease(b) => held.retain(|p| *p != EventType::ButtonPress(b)),
             _ => {}
         }
-        if let Err(e) = simulate(&ev) {
-            eprintln!("simulate {ev:?} failed: {e:?}");
+        if simulate(&ev).is_err() && !std::mem::replace(&mut warned, true) {
+            eprintln!("this machine refused an input event (locked?)");
         }
     }
     Ok(())
