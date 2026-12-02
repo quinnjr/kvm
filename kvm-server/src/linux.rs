@@ -333,13 +333,16 @@ fn scan(tx: &Sender<Msg>, open: &Open) -> usize {
         // A key held while we take over (say, the Enter that started us)
         // would have its release go to the twin, which never pressed it, and
         // stay stuck down for the desktop. Wait it out.
+        let held = |dev: &Device| {
+            dev.get_key_state()
+                .is_ok_and(|keys| keys.iter().next().is_some())
+        };
         let start = Instant::now();
-        while dev
-            .get_key_state()
-            .is_ok_and(|keys| keys.iter().next().is_some())
-            && start.elapsed() < Duration::from_secs(5)
-        {
+        while held(&dev) && start.elapsed() < Duration::from_secs(5) {
             thread::sleep(Duration::from_millis(20));
+        }
+        if held(&dev) {
+            continue; // still held: try again on the next scan
         }
         if let Err(e) = dev.grab() {
             eprintln!("can't take over {}: {e}", path.display());
@@ -349,9 +352,11 @@ fn scan(tx: &Sender<Msg>, open: &Open) -> usize {
         // The desktop already saw whatever queued up before the grab: drop it
         // rather than pass it on a second time.
         if dev.set_nonblocking(true).is_ok() {
+            // (Events only leave evdev's buffer once iterated.)
             for _ in 0..1000 {
-                if dev.fetch_events().is_err() {
-                    break; // drained
+                match dev.fetch_events() {
+                    Ok(events) => events.for_each(drop),
+                    Err(_) => break, // drained
                 }
             }
             let _ = dev.set_nonblocking(false);
