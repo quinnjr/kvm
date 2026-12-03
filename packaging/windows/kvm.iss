@@ -17,6 +17,7 @@ PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\{#Bin}.exe
+SetupIconFile=packaging\icons\kvm.ico
 SourceDir=..\..
 Compression=lzma2
 SolidCompression=yes

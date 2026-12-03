@@ -13,6 +13,8 @@
     <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/quinnjr/kvm" />
+    <Icon Id="kvm.ico" SourceFile="packaging/icons/kvm.ico" />
+    <Property Id="ARPPRODUCTICON" Value="kvm.ico" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="$(var.Bin)">

@@ -3,6 +3,6 @@ Type=Application
 Name=KVM Client Settings
 Comment=Password and connection settings for kvm-client
 Exec=kvm-client --settings
-Icon=input-keyboard
+Icon=kvm-client
 Terminal=false
 Categories=Utility;

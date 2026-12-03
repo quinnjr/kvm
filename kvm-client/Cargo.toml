@@ -24,6 +24,9 @@ keyring-core.workspace = true
 winapi.workspace = true
 tray-icon.workspace = true
 
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 # Linux packages (built by the release workflow): cargo deb / cargo generate-rpm.
 [package.metadata.deb]
 maintainer = "Joseph Quinn <quinnjr@users.noreply.github.com>"
@@ -35,6 +38,7 @@ Replays the input it receives through XTest, so it needs an X11 session
 assets = [
   ["target/release/kvm-client", "usr/bin/", "755"],
   ["../packaging/linux/kvm-client.desktop", "usr/share/applications/", "644"],
+  ["../packaging/icons/kvm.svg", "usr/share/icons/hicolor/scalable/apps/kvm-client.svg", "644"],
   ["../LICENSE-MIT", "usr/share/doc/kvm-client/", "644"],
   ["../LICENSE-APACHE", "usr/share/doc/kvm-client/", "644"],
 ]
@@ -43,6 +47,7 @@ assets = [
 assets = [
   { source = "target/release/kvm-client", dest = "/usr/bin/kvm-client", mode = "755" },
   { source = "../packaging/linux/kvm-client.desktop", dest = "/usr/share/applications/kvm-client.desktop", mode = "644" },
+  { source = "../packaging/icons/kvm.svg", dest = "/usr/share/icons/hicolor/scalable/apps/kvm-client.svg", mode = "644" },
   { source = "../LICENSE-MIT", dest = "/usr/share/licenses/kvm-client/LICENSE-MIT", mode = "644", doc = true },
   { source = "../LICENSE-APACHE", dest = "/usr/share/licenses/kvm-client/LICENSE-APACHE", mode = "644", doc = true },
 ]
