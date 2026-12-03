@@ -18,6 +18,7 @@ jobs:
   build:
     name: build (${{ matrix.os }})
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: windows-latest
@@ -100,6 +101,7 @@ jobs:
   install-test:
     needs: build
     strategy:
+      fail-fast: false
       matrix:
         include:
           - image: debian:12
