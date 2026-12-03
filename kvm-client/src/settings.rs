@@ -21,7 +21,13 @@ pub fn run() -> bool {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([380.0, 150.0])
-            .with_resizable(false),
+            .with_resizable(false)
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!(
+                    "../../packaging/icons/kvm-256.png"
+                ))
+                .expect("window icon image"),
+            ),
         ..Default::default()
     };
     let result = eframe::run_ui_native("kvm-client settings", options, move |ui, _frame| {

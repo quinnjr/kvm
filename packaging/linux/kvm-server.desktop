@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=KVM Server Settings
+Comment=Password and connection settings for kvm-server
+Exec=kvm-server --settings
+Icon=kvm-server
+Terminal=false
+Categories=Utility;

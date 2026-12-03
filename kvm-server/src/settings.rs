@@ -21,7 +21,13 @@ pub fn run() -> bool {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([340.0, 160.0])
-            .with_resizable(false),
+            .with_resizable(false)
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!(
+                    "../../packaging/icons/kvm-256.png"
+                ))
+                .expect("window icon image"),
+            ),
         ..Default::default()
     };
     let result = eframe::run_ui_native("kvm-server settings", options, move |ui, _frame| {
@@ -71,4 +77,22 @@ pub fn run() -> bool {
         eprintln!("settings window failed: {e}");
     }
     saved.get()
+}
+
+#[cfg(test)]
+mod tests {
+    /// The window and tray icons decode (both programs embed these files).
+    #[test]
+    fn icons_decode() {
+        for (png, size) in [
+            (
+                &include_bytes!("../../packaging/icons/kvm-256.png")[..],
+                256,
+            ),
+            (&include_bytes!("../../packaging/icons/kvm-32.png")[..], 32),
+        ] {
+            let icon = eframe::icon_data::from_png_bytes(png).expect("valid PNG");
+            assert_eq!((icon.width, icon.height), (size, size));
+        }
+    }
 }

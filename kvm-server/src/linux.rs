@@ -50,7 +50,8 @@ user logged in at the screen (not root), and let that user do both:
     | sudo tee /etc/udev/rules.d/60-kvm-uinput.rules
   sudo modprobe uinput && sudo udevadm control --reload && sudo udevadm trigger
 then log out and back in. (Members of the input group can read every
-keystroke, so only add users you trust.)";
+keystroke, so only add users you trust.) The .deb and .rpm packages install the
+udev rule and load uinput: only the usermod step is left.";
 
 /// Mouse buttons physically down, one bit per BTN_LEFT.. code.
 static BUTTONS: AtomicU8 = AtomicU8::new(0);

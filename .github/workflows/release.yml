@@ -1,9 +1,12 @@
 name: Release
 
-# Push a tag like v0.1.0 to build the binaries and publish a GitHub release.
+# Push a tag like v0.1.0 to build the binaries and installers and publish a
+# GitHub release. Run it by hand (Actions > Release > Run workflow) to build
+# and test everything without publishing.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,12 +18,15 @@ jobs:
   build:
     name: build (${{ matrix.os }})
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: windows-latest
             suffix: windows-x86_64
             ext: .exe
-          - os: ubuntu-latest
+          # The oldest supported Ubuntu, so the binaries and packages need
+          # only an old glibc and run on most distributions.
+          - os: ubuntu-22.04
             suffix: linux-x86_64
             ext: ""
     runs-on: ${{ matrix.os }}
@@ -44,6 +50,45 @@ jobs:
           for bin in kvm-server kvm-client; do
             cp "target/release/$bin${{ matrix.ext }}" "dist/$bin-${{ matrix.suffix }}${{ matrix.ext }}"
           done
+          echo "VERSION=$(cargo pkgid -p kvm-server | sed 's/.*[#@]//')" >> "$GITHUB_ENV"
+
+      # .msi (WiX) and setup .exe (Inno Setup) for each program; see
+      # packaging/windows.
+      - name: Windows installers
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          dotnet tool install --global wix --version 6.0.2
+          export PATH="$PATH:$USERPROFILE/.dotnet/tools"
+          wix extension add -g WixToolset.Firewall.wixext/6.0.2
+          command -v iscc || choco install innosetup --no-progress -y
+          export PATH="$PATH:/c/Program Files (x86)/Inno Setup 6"
+
+          build() { # bin, title, MSI upgrade code, Inno Setup app id
+            wix build -arch x64 -ext WixToolset.Firewall.wixext \
+              -d Bin="$1" -d Title="$2" -d Version="$VERSION" -d UpgradeCode="$3" \
+              -d Exe="target/release/$1.exe" \
+              packaging/windows/kvm.wxs -o "dist/$1-${{ matrix.suffix }}.msi"
+            iscc -Q "-DBin=$1" "-DTitle=$2" "-DVersion=$VERSION" "-DAppId=$4" \
+              "-DExe=target\\release\\$1.exe" \
+              "-O$(cygpath -w "$PWD/dist")" "-F$1-${{ matrix.suffix }}-setup" packaging/windows/kvm.iss
+          }
+          build kvm-server "KVM Server" 82D80303-68E9-47CA-91B0-76DBD73F91C8 85FF52DF-F49E-441E-894B-DBF9F0649F86
+          build kvm-client "KVM Client" C72C35A5-78B1-492A-81F8-F14A9A4CBC3C E3A77E80-8AD7-46B5-B9BB-6CFED4FEC309
+          rm -f dist/*.wixpdb
+          ls -l dist
+
+      # .deb and .rpm for each program; see [package.metadata.*] in the
+      # crates' Cargo.toml and packaging/linux.
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          cargo install --locked cargo-deb@3.8.0 cargo-generate-rpm@0.21.1
+          for bin in kvm-server kvm-client; do
+            cargo deb -p "$bin" --no-build -o dist/
+            cargo generate-rpm -p "$bin" -o dist/
+          done
+          ls -l dist
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -51,8 +96,39 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  release:
+  # Install the Linux packages on a Debian- and a Fedora-based system, so a
+  # missing or misnamed dependency fails here rather than for users.
+  install-test:
     needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: debian:12
+            install: apt-get update && apt-get install -y ./dist/*.deb
+          - image: fedora:latest
+            install: dnf install -y ./dist/*.rpm
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-linux-x86_64
+          path: dist
+
+      - name: Install
+        run: ${{ matrix.install }}
+
+      - name: Libraries resolve
+        run: |
+          for bin in kvm-server kvm-client; do
+            if ldd "/usr/bin/$bin" | grep 'not found'; then exit 1; fi
+          done
+          test -f /usr/lib/udev/rules.d/60-kvm-server-uinput.rules
+
+  release:
+    needs: [build, install-test]
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the release
