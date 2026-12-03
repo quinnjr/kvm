@@ -1,0 +1,107 @@
+//! Client settings, stored as JSON in `%APPDATA%\kvm\client.json`
+//! (`~/.config/kvm/client.json` elsewhere); the password goes in the system
+//! keyring instead.
+
+use crate::secret;
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+/// Keyring user name for the client's password.
+const WHO: &str = "client";
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Config {
+    /// "ip:port" of the server, or empty to find it with mDNS. Only an IP
+    /// literal is accepted, so no DNS lookup can leave the LAN.
+    pub server: String,
+    /// Must match the server's password.
+    /// Kept in the system keyring, never written to the settings file.
+    #[serde(skip)]
+    pub password: String,
+    /// Where older versions stored the password in plain text; moved to the
+    /// keyring on load.
+    #[serde(rename = "password", skip_serializing)]
+    plaintext: String,
+}
+
+impl Config {
+    /// Errors only if the keyring can't be read.
+    pub fn load() -> Result<Self, String> {
+        let mut cfg: Self = std::fs::read_to_string(path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        cfg.password = secret::load(WHO)?;
+        if !cfg.plaintext.is_empty() {
+            // An older version kept the password in the file: move it.
+            if cfg.password.is_empty() {
+                cfg.password = cfg.plaintext.clone();
+            }
+            match cfg.save() {
+                Ok(()) => cfg.plaintext.clear(),
+                Err(e) => eprintln!("could not move the password out of the settings file: {e}"),
+            }
+        }
+        Ok(cfg)
+    }
+
+    /// Writes the password to the keyring, then everything else to the file.
+    pub fn save(&self) -> Result<(), String> {
+        secret::store(WHO, &self.password)?;
+        let path = path();
+        let json = serde_json::to_string_pretty(self).expect("serialize config");
+        std::fs::create_dir_all(path.parent().expect("config dir"))
+            .and_then(|()| std::fs::write(path, json))
+            .map_err(|e| e.to_string())
+    }
+
+    /// The configured server address, if any; errors if it's not a LAN IP.
+    pub fn server_addr(&self) -> Result<Option<SocketAddr>, String> {
+        let s = self.server.trim();
+        if s.is_empty() {
+            return Ok(None);
+        }
+        let addr: SocketAddr = s
+            .parse()
+            .map_err(|_| format!("{s:?} is not an ip:port address"))?;
+        if !crate::proto::is_lan(addr.ip()) {
+            return Err(format!("{} is not a private LAN address", addr.ip()));
+        }
+        Ok(Some(addr))
+    }
+}
+
+fn path() -> PathBuf {
+    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    let base = var("APPDATA")
+        .or_else(|| var("XDG_CONFIG_HOME"))
+        .map(PathBuf::from)
+        .or_else(|| var("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("kvm").join("client.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_never_written_to_file() {
+        let cfg = Config {
+            server: "192.168.1.10:7878".into(),
+            password: "secret".into(),
+            plaintext: "old".into(),
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(
+            !json.contains("password") && !json.contains("secret"),
+            "{json}"
+        );
+
+        // An older file's plaintext password is picked up for migration.
+        let old: Config = serde_json::from_str(r#"{"server":"","password":"p"}"#).unwrap();
+        assert_eq!((old.plaintext.as_str(), old.password.as_str()), ("p", ""));
+    }
+}

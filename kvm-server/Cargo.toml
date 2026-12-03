@@ -1,0 +1,30 @@
+[package]
+name = "kvm-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rdev.workspace = true
+serde_json.workspace = true
+mdns-sd.workspace = true
+eframe.workspace = true
+serde.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+chacha20poly1305.workspace = true
+getrandom.workspace = true
+keyring.workspace = true
+keyring-core.workspace = true
+
+# Windows: low-level hooks (rdev's grab) capture input; tray icon.
+[target.'cfg(windows)'.dependencies]
+rdev = { workspace = true, features = ["unstable_grab"] }
+winapi.workspace = true
+tray-icon.workspace = true
+
+# Linux: input is read from /dev/input and passed through /dev/uinput.
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev.workspace = true
+libc.workspace = true
+zbus.workspace = true
