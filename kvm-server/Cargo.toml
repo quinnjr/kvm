@@ -3,6 +3,9 @@ name = "kvm-server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shares this machine's keyboard and mouse with a kvm-client on the LAN"
 
 [dependencies]
 rdev.workspace = true
@@ -28,3 +31,33 @@ tray-icon.workspace = true
 evdev.workspace = true
 libc.workspace = true
 zbus.workspace = true
+
+# Linux packages (built by the release workflow): cargo deb / cargo generate-rpm.
+[package.metadata.deb]
+maintainer = "Joseph Quinn <quinnjr@users.noreply.github.com>"
+section = "utils"
+depends = "$auto"
+extended-description = """\
+Reads keyboards and mice from /dev/input and passes them through /dev/uinput
+while they are not forwarded. Installs a udev rule giving the input group
+/dev/uinput; add each user who runs it to the input group."""
+maintainer-scripts = "../packaging/linux/deb/kvm-server"
+assets = [
+  ["target/release/kvm-server", "usr/bin/", "755"],
+  ["../packaging/linux/60-kvm-server-uinput.rules", "usr/lib/udev/rules.d/", "644"],
+  ["../packaging/linux/kvm-server-uinput.conf", "usr/lib/modules-load.d/kvm-server.conf", "644"],
+  ["../packaging/linux/kvm-server.desktop", "usr/share/applications/", "644"],
+  ["../LICENSE-MIT", "usr/share/doc/kvm-server/", "644"],
+  ["../LICENSE-APACHE", "usr/share/doc/kvm-server/", "644"],
+]
+
+[package.metadata.generate-rpm]
+post_install_script = "../packaging/linux/rpm-kvm-server-post.sh"
+assets = [
+  { source = "target/release/kvm-server", dest = "/usr/bin/kvm-server", mode = "755" },
+  { source = "../packaging/linux/60-kvm-server-uinput.rules", dest = "/usr/lib/udev/rules.d/60-kvm-server-uinput.rules", mode = "644" },
+  { source = "../packaging/linux/kvm-server-uinput.conf", dest = "/usr/lib/modules-load.d/kvm-server.conf", mode = "644" },
+  { source = "../packaging/linux/kvm-server.desktop", dest = "/usr/share/applications/kvm-server.desktop", mode = "644" },
+  { source = "../LICENSE-MIT", dest = "/usr/share/licenses/kvm-server/LICENSE-MIT", mode = "644", doc = true },
+  { source = "../LICENSE-APACHE", dest = "/usr/share/licenses/kvm-server/LICENSE-APACHE", mode = "644", doc = true },
+]

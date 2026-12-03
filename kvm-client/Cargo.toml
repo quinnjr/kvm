@@ -3,6 +3,9 @@ name = "kvm-client"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Takes keyboard and mouse input from a kvm-server on the LAN"
 
 [dependencies]
 rdev.workspace = true
@@ -20,3 +23,26 @@ keyring-core.workspace = true
 [target.'cfg(windows)'.dependencies]
 winapi.workspace = true
 tray-icon.workspace = true
+
+# Linux packages (built by the release workflow): cargo deb / cargo generate-rpm.
+[package.metadata.deb]
+maintainer = "Joseph Quinn <quinnjr@users.noreply.github.com>"
+section = "utils"
+depends = "$auto"
+extended-description = """\
+Replays the input it receives through XTest, so it needs an X11 session
+(or XWayland)."""
+assets = [
+  ["target/release/kvm-client", "usr/bin/", "755"],
+  ["../packaging/linux/kvm-client.desktop", "usr/share/applications/", "644"],
+  ["../LICENSE-MIT", "usr/share/doc/kvm-client/", "644"],
+  ["../LICENSE-APACHE", "usr/share/doc/kvm-client/", "644"],
+]
+
+[package.metadata.generate-rpm]
+assets = [
+  { source = "target/release/kvm-client", dest = "/usr/bin/kvm-client", mode = "755" },
+  { source = "../packaging/linux/kvm-client.desktop", dest = "/usr/share/applications/kvm-client.desktop", mode = "644" },
+  { source = "../LICENSE-MIT", dest = "/usr/share/licenses/kvm-client/LICENSE-MIT", mode = "644", doc = true },
+  { source = "../LICENSE-APACHE", dest = "/usr/share/licenses/kvm-client/LICENSE-APACHE", mode = "644", doc = true },
+]
