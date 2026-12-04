@@ -14,15 +14,11 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-#[path = "../../kvm-server/src/app.rs"]
-mod app;
+use kvm_common::{app, proto, secret};
+
 mod client;
 mod config;
 mod gui;
-#[path = "../../kvm-server/src/proto.rs"]
-mod proto;
-#[path = "../../kvm-server/src/secret.rs"]
-mod secret;
 
 fn main() {
     let background = std::env::args().any(|a| a == "--background");

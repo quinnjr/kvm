@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Renders the PNGs and kvm.ico from the SVGs. Needs resvg
+"""Renders the PNGs and kvm.ico (into kvm-common/assets) from the SVGs. Needs resvg
 (cargo install resvg). Run from this directory after changing an SVG."""
 import os
 import struct
@@ -13,8 +13,8 @@ def png(svg, size, out, keep=True):
     return data
 
 # Committed PNGs the programs embed: the window icon and the tray icon.
-png("kvm.svg", 256, "kvm-256.png")
-png("kvm-small.svg", 32, "kvm-32.png")
+png("kvm.svg", 256, "../../kvm-common/assets/kvm-256.png")
+png("kvm-small.svg", 32, "../../kvm-common/assets/kvm-32.png")
 
 # kvm.ico: the simplified drawing up to 32 px, the full one above. Each
 # entry is a PNG, which Windows reads since Vista.
@@ -27,4 +27,4 @@ offset, data = 6 + 16 * len(entries), b""
 for size, image in entries:
     header += struct.pack("<BBBBHHII", size % 256, size % 256, 0, 0, 1, 32, len(image), offset + len(data))
     data += image
-open("kvm.ico", "wb").write(header + data)
+open("../../kvm-common/assets/kvm.ico", "wb").write(header + data)
