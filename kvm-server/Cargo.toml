@@ -5,27 +5,24 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "../README.md"
+keywords = ["kvm", "keyboard", "mouse", "sharing", "lan"]
+categories = ["gui", "network-programming"]
 description = "Shares this machine's keyboard and mouse with a kvm-client on the LAN"
 
 [dependencies]
+kvm-common.workspace = true
 rdev.workspace = true
 serde_json.workspace = true
 mdns-sd.workspace = true
 eframe.workspace = true
 serde.workspace = true
-hmac.workspace = true
-sha2.workspace = true
-chacha20poly1305.workspace = true
-getrandom.workspace = true
-keyring.workspace = true
-keyring-core.workspace = true
 if-addrs.workspace = true
 
-# Windows: low-level hooks (rdev's grab) capture input; tray icon.
+# Windows: low-level hooks (rdev's grab) capture input.
 [target.'cfg(windows)'.dependencies]
 rdev = { workspace = true, features = ["unstable_grab"] }
 winapi.workspace = true
-tray-icon.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

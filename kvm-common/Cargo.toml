@@ -1,0 +1,26 @@
+[package]
+name = "kvm-common"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../README.md"
+keywords = ["kvm", "keyboard", "mouse", "sharing", "lan"]
+categories = ["gui", "network-programming"]
+description = "Shared parts of kvm-server and kvm-client: wire protocol, keyring and window"
+# Tells the programs' build scripts where the Windows icon is (DEP_KVM_COMMON_ICO).
+links = "kvm-common"
+
+[dependencies]
+eframe.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+chacha20poly1305.workspace = true
+getrandom.workspace = true
+keyring.workspace = true
+keyring-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winapi.workspace = true
+tray-icon.workspace = true

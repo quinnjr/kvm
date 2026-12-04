@@ -27,7 +27,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(any(windows, target_os = "linux"))]
-mod app;
+use kvm_common::{app, proto, secret};
+
 #[cfg(any(windows, target_os = "linux"))]
 mod config;
 #[cfg(any(windows, target_os = "linux"))]
@@ -36,10 +37,6 @@ mod gui;
 #[cfg_attr(windows, path = "win.rs")]
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 mod platform;
-#[cfg(any(windows, target_os = "linux"))]
-mod proto;
-#[cfg(any(windows, target_os = "linux"))]
-mod secret;
 #[cfg(any(windows, target_os = "linux"))]
 mod server;
 

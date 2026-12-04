@@ -1,5 +1,4 @@
-//! Shared by kvm-server and kvm-client (the client compiles this same file via
-//! `#[path]`): the mDNS name, the LAN-only rule and the wire protocol.
+//! The mDNS name, the LAN-only rule and the wire protocol.
 //!
 //! Handshake, one line each, right after the TCP connect:
 //!   client -> server: hello = "<width> <height> <client-nonce>"
@@ -123,7 +122,6 @@ impl Session {
         nonce.into()
     }
 
-    #[allow(dead_code)] // server side only
     /// The next line to send for `json` (empty for a heartbeat), with newline.
     pub fn seal(&mut self, json: &str) -> String {
         // Padded with spaces to a multiple of PAD bytes, so a line's length
@@ -138,7 +136,6 @@ impl Session {
         format!("{}\n", hex(&sealed))
     }
 
-    #[allow(dead_code)] // client side only
     /// The json of a received line, or None if it wasn't sealed for this
     /// connection at this position.
     pub fn open(&mut self, line: &str) -> Option<String> {
