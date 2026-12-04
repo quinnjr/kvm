@@ -15,7 +15,6 @@ pub fn init() {
     // Physical pixels everywhere, so hook coordinates match screen metrics
     // even with display scaling (125%, 150%, ...).
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    crate::tray::spawn();
 }
 
 /// The hooks see nothing while Windows is locked, so there's nothing to check.
@@ -33,7 +32,14 @@ pub fn capture(state: State) {
     let state = RefCell::new(state);
     let hook = move |ev: rdev::Event| state.borrow_mut().on_event(ev.event_type).then_some(ev);
     if let Err(e) = rdev::grab(hook) {
-        eprintln!("grab failed: {e:?}");
+        crate::app::set_problem(
+            "capture",
+            Some(crate::app::Problem {
+                title: "Can't watch the keyboard and mouse".into(),
+                detail: format!("Windows refused the input hooks ({e:?}). Restart KVM Server."),
+                commands: None,
+            }),
+        );
     }
 }
 
@@ -81,4 +87,10 @@ pub fn button_down() -> bool {
     [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
         .into_iter()
         .any(|vk| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0)
+}
+
+/// Windows' hooks see nothing while it's locked, so there's never a reason
+/// to show.
+pub fn not_forwarding() -> Option<String> {
+    None
 }

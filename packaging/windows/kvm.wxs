@@ -3,7 +3,7 @@
     wix build -arch x64 -ext WixToolset.Firewall.wixext -d Bin=kvm-server
       -d Title="KVM Server" -d Version=0.1.0 -d UpgradeCode=<guid>
       -d Exe=target\release\kvm-server.exe kvm.wxs -o kvm-server.msi
-  Installs to Program Files\<Bin>, adds Start menu shortcuts and lets the
+  Installs to Program Files\<Bin>, adds a Start menu shortcut and lets the
   program through Windows Firewall from the local subnet only.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
@@ -22,8 +22,6 @@
           <File Id="exe" Source="$(var.Exe)" Name="$(var.Bin).exe" KeyPath="yes">
             <Shortcut Id="run" Directory="ProgramMenuFolder" Name="$(var.Title)"
                       WorkingDirectory="INSTALLFOLDER" />
-            <Shortcut Id="settings" Directory="ProgramMenuFolder" Name="$(var.Title) Settings"
-                      Arguments="--settings" WorkingDirectory="INSTALLFOLDER" />
             <fw:FirewallException Id="lan" Name="$(var.Bin)" Scope="localSubnet"
                                   Description="$(var.Title): LAN connections and mDNS discovery" />
           </File>

@@ -2443,7 +2443,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-client"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chacha20poly1305",
  "eframe",
@@ -2463,13 +2463,14 @@ dependencies = [
 
 [[package]]
 name = "kvm-server"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chacha20poly1305",
  "eframe",
  "evdev",
  "getrandom",
  "hmac",
+ "if-addrs",
  "keyring",
  "keyring-core",
  "libc",
