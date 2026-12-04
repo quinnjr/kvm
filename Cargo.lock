@@ -2445,41 +2445,44 @@ dependencies = [
 name = "kvm-client"
 version = "0.2.0"
 dependencies = [
+ "eframe",
+ "kvm-common",
+ "mdns-sd",
+ "rdev",
+ "serde",
+ "serde_json",
+ "winapi",
+ "winresource",
+]
+
+[[package]]
+name = "kvm-common"
+version = "0.2.0"
+dependencies = [
  "chacha20poly1305",
  "eframe",
  "getrandom",
  "hmac",
  "keyring",
  "keyring-core",
- "mdns-sd",
- "rdev",
- "serde",
- "serde_json",
  "sha2",
  "tray-icon",
  "winapi",
- "winresource",
 ]
 
 [[package]]
 name = "kvm-server"
 version = "0.2.0"
 dependencies = [
- "chacha20poly1305",
  "eframe",
  "evdev",
- "getrandom",
- "hmac",
  "if-addrs",
- "keyring",
- "keyring-core",
+ "kvm-common",
  "libc",
  "mdns-sd",
  "rdev",
  "serde",
  "serde_json",
- "sha2",
- "tray-icon",
  "winapi",
  "winresource",
  "zbus",

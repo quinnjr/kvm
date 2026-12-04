@@ -1,6 +1,5 @@
 //! The password lives in the system keyring (Windows Credential Manager, or
-//! the Secret Service on Linux), never in a settings file. Shared by both
-//! crates: the client compiles this same file via `#[path]`.
+//! the Secret Service on Linux), never in a settings file.
 
 use keyring::Error;
 

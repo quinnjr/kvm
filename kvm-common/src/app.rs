@@ -1,8 +1,6 @@
-//! The desktop-app side both programs share (kvm-client compiles this same
-//! file via `#[path]`): look and feel, the activity log, problems to show,
-//! the tray icon (Windows), keeping to a single running copy, and starting
-//! at sign-in.
-#![allow(dead_code)] // each program uses a different part
+//! The desktop-app side both programs share: look and feel, the activity
+//! log, problems to show, the tray icon (Windows), keeping to a single
+//! running copy, and starting at sign-in.
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Ui};
 use std::collections::{BTreeMap, VecDeque};
@@ -20,7 +18,7 @@ pub const WARN: Color32 = Color32::from_rgb(0xf5, 0x9e, 0x0b);
 pub const BAD: Color32 = Color32::from_rgb(0xef, 0x44, 0x44);
 pub const IDLE: Color32 = Color32::from_rgb(0x94, 0xa3, 0xb8);
 
-const ICON_PNG: &[u8] = include_bytes!("../../packaging/icons/kvm-256.png");
+const ICON_PNG: &[u8] = include_bytes!("../assets/kvm-256.png");
 
 /// Set by the tray or a second launch: bring the window back.
 pub static SHOW: AtomicBool = AtomicBool::new(false);
@@ -795,9 +793,8 @@ pub fn tray(title: &'static str, pause_label: &'static str, paused: std::sync::A
             }
         }));
 
-        let small =
-            eframe::icon_data::from_png_bytes(include_bytes!("../../packaging/icons/kvm-32.png"))
-                .expect("tray icon image");
+        let small = eframe::icon_data::from_png_bytes(include_bytes!("../assets/kvm-32.png"))
+            .expect("tray icon image");
         let _tray = TrayIconBuilder::new()
             .with_tooltip(title)
             .with_icon(Icon::from_rgba(small.rgba, small.width, small.height).expect("tray icon"))
@@ -851,7 +848,7 @@ mod tests {
     fn icons_decode() {
         for (png, size) in [
             (ICON_PNG, 256),
-            (&include_bytes!("../../packaging/icons/kvm-32.png")[..], 32),
+            (&include_bytes!("../assets/kvm-32.png")[..], 32),
         ] {
             let icon = eframe::icon_data::from_png_bytes(png).expect("valid PNG");
             assert_eq!((icon.width, icon.height), (size, size));
