@@ -1,8 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=KVM Client Settings
-Comment=Password and connection settings for kvm-client
-Exec=kvm-client --settings
+Name=KVM Client
+Comment=Use the keyboard and mouse of another computer
+Exec=kvm-client
 Icon=kvm-client
+StartupWMClass=kvm-client
 Terminal=false
 Categories=Utility;

@@ -10,12 +10,27 @@ use std::path::PathBuf;
 /// Keyring user name for the client's password.
 const WHO: &str = "client";
 
-#[derive(Serialize, Deserialize, Default)]
+/// Which server to connect to.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub enum Choice {
+    /// The first one found on the LAN.
+    Auto,
+    /// The one advertised under `Config::pinned`.
+    Pinned,
+    /// The address in `Config::server`.
+    Manual,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
 pub struct Config {
-    /// "ip:port" of the server, or empty to find it with mDNS. Only an IP
-    /// literal is accepted, so no DNS lookup can leave the LAN.
+    /// "ip:port" of the server, for Choice::Manual. Only an IP literal is
+    /// accepted, so no DNS lookup can leave the LAN.
     pub server: String,
+    /// The mDNS name of the server, for Choice::Pinned.
+    pub pinned: String,
+    /// None in files from older versions, which only had `server`.
+    choice: Option<Choice>,
     /// Must match the server's password.
     /// Kept in the system keyring, never written to the settings file.
     #[serde(skip)]
@@ -27,13 +42,18 @@ pub struct Config {
 }
 
 impl Config {
-    /// Errors only if the keyring can't be read.
-    pub fn load() -> Result<Self, String> {
+    /// The settings, and why the password couldn't be read from the keyring
+    /// if it couldn't (the rest still comes from the file; the password is
+    /// then empty and must not be saved over the real one).
+    pub fn load() -> (Self, Option<String>) {
         let mut cfg: Self = std::fs::read_to_string(path())
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        cfg.password = secret::load(WHO)?;
+        match secret::load(WHO) {
+            Ok(password) => cfg.password = password,
+            Err(e) => return (cfg, Some(e)),
+        }
         if !cfg.plaintext.is_empty() {
             // An older version kept the password in the file: move it.
             if cfg.password.is_empty() {
@@ -41,10 +61,12 @@ impl Config {
             }
             match cfg.save() {
                 Ok(()) => cfg.plaintext.clear(),
-                Err(e) => eprintln!("could not move the password out of the settings file: {e}"),
+                Err(e) => crate::app::warn(format!(
+                    "could not move the password out of the settings file: {e}"
+                )),
             }
         }
-        Ok(cfg)
+        (cfg, None)
     }
 
     /// Writes the password to the keyring, then everything else to the file.
@@ -55,6 +77,18 @@ impl Config {
         std::fs::create_dir_all(path.parent().expect("config dir"))
             .and_then(|()| std::fs::write(path, json))
             .map_err(|e| e.to_string())
+    }
+
+    pub fn choice(&self) -> Choice {
+        self.choice.unwrap_or(if self.server.trim().is_empty() {
+            Choice::Auto
+        } else {
+            Choice::Manual
+        })
+    }
+
+    pub fn set_choice(&mut self, choice: Choice) {
+        self.choice = Some(choice);
     }
 
     /// The configured server address, if any; errors if it's not a LAN IP.
@@ -93,6 +127,7 @@ mod tests {
             server: "192.168.1.10:7878".into(),
             password: "secret".into(),
             plaintext: "old".into(),
+            ..Default::default()
         };
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(
@@ -103,5 +138,13 @@ mod tests {
         // An older file's plaintext password is picked up for migration.
         let old: Config = serde_json::from_str(r#"{"server":"","password":"p"}"#).unwrap();
         assert_eq!((old.plaintext.as_str(), old.password.as_str()), ("p", ""));
+    }
+
+    #[test]
+    fn older_files_keep_their_choice() {
+        let typed: Config = serde_json::from_str(r#"{"server":"192.168.1.10:7878"}"#).unwrap();
+        assert_eq!(typed.choice(), Choice::Manual);
+        let blank: Config = serde_json::from_str(r#"{"server":""}"#).unwrap();
+        assert_eq!(blank.choice(), Choice::Auto);
     }
 }

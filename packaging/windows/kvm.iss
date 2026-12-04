@@ -2,7 +2,7 @@
 ; workflow:
 ;   iscc /DBin=kvm-server "/DTitle=KVM Server" /DVersion=0.1.0 /DAppId=<guid>
 ;        /DExe=target\release\kvm-server.exe /Odist /Fkvm-server-setup kvm.iss
-; Installs to Program Files\<Bin>, adds Start menu shortcuts and lets the
+; Installs to Program Files\<Bin>, adds a Start menu shortcut and lets the
 ; program through Windows Firewall from the local subnet only.
 
 [Setup]
@@ -30,7 +30,10 @@ Source: "LICENSE-APACHE"; DestDir: "{app}"
 
 [Icons]
 Name: "{autoprograms}\{#Title}"; Filename: "{app}\{#Bin}.exe"
-Name: "{autoprograms}\{#Title} Settings"; Filename: "{app}\{#Bin}.exe"; Parameters: "--settings"
+
+[Registry]
+; "Start when I sign in" (set from the app) shouldn't outlive the program.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "{#Bin}"; Flags: uninsdeletevalue dontcreatekey
 
 [Run]
 ; Replace any rule an earlier install added, then allow the LAN only.

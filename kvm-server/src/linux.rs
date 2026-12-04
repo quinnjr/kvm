@@ -42,16 +42,34 @@ use std::time::{Duration, Instant};
 /// Our virtual devices' names start with this, so we never take them over.
 const PREFIX: &str = "kvm-server: ";
 
+/// What to run so kvm-server may read /dev/input and write /dev/uinput.
+/// (The .deb and .rpm packages already install the udev rule and load
+/// uinput: only the usermod step is left.)
 const SETUP: &str = "\
-kvm-server needs to read /dev/input/event* and write /dev/uinput. Run it as the
-user logged in at the screen (not root), and let that user do both:
-  sudo usermod -aG input $USER
-  echo 'KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\", OPTIONS+=\"static_node=uinput\"' \\
-    | sudo tee /etc/udev/rules.d/60-kvm-uinput.rules
-  sudo modprobe uinput && sudo udevadm control --reload && sudo udevadm trigger
-then log out and back in. (Members of the input group can read every
-keystroke, so only add users you trust.) The .deb and .rpm packages install the
-udev rule and load uinput: only the usermod step is left.";
+sudo usermod -aG input $USER
+echo 'KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\", OPTIONS+=\"static_node=uinput\"' \\
+  | sudo tee /etc/udev/rules.d/60-kvm-uinput.rules
+sudo modprobe uinput && sudo udevadm control --reload && sudo udevadm trigger";
+
+/// Shown while no keyboard or mouse could be taken over.
+fn setup_problem(why: &str) -> crate::app::Problem {
+    crate::app::Problem {
+        title: "Needs access to the keyboard and mouse".into(),
+        detail: format!(
+            "{why}. Run these once, then sign out and back in. (Members of the input \
+             group can read every keystroke, so only add users you trust. If you \
+             installed the .deb or .rpm, only the first line is needed.)"
+        ),
+        commands: Some(SETUP.into()),
+    }
+}
+
+/// Why input isn't forwarded right now (locked, another session...), if so.
+static NOT_FORWARDING: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn not_forwarding() -> Option<String> {
+    NOT_FORWARDING.lock().unwrap().clone()
+}
 
 /// Mouse buttons physically down, one bit per BTN_LEFT.. code.
 static BUTTONS: AtomicU8 = AtomicU8::new(0);
@@ -120,9 +138,18 @@ fn watch_session(last: &mut Option<Result<bool, String>>) {
     UNLOCKED.store(now == Ok(true), Ordering::Relaxed);
     UNLOCKED_AT.store(now_ms(), Ordering::Relaxed);
     if last.as_ref() != Some(&now) {
-        if let Err(e) = &now {
-            eprintln!("not forwarding: {e}");
+        let why = match &now {
+            Ok(true) => None,
+            Ok(false) => Some("this computer is locked".to_string()),
+            Err(e) => Some(e.clone()),
+        };
+        match &why {
+            Some(why) => crate::app::info(format!("not sharing: {why}")),
+            None if last.is_some() => crate::app::info("sharing again: session unlocked"),
+            None => {}
         }
+        *NOT_FORWARDING.lock().unwrap() = why;
+        crate::app::repaint();
         *last = Some(now);
     }
 }
@@ -192,13 +219,14 @@ pub fn desktop() -> Rect {
                 h: h.max(1) as f64,
             },
             (Err(_), Some((_, last))) => last,
-            (Err(e), None) => {
-                eprintln!(
-                    "can't read the screen size ({e:?}): kvm-server needs an X11 or XWayland \
-                     display (is DISPLAY set?)"
-                );
-                std::process::exit(1);
-            }
+            // Reported by the device scan (this may be the input thread,
+            // which must never wait on anything); asked again in 2 s.
+            (Err(_), None) => Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 1920.0,
+                h: 1080.0,
+            },
         };
         cache.set(Some((Instant::now(), rect)));
         rect
@@ -229,15 +257,30 @@ pub fn button_down() -> bool {
 pub fn capture(state: State) {
     let (tx, rx) = channel();
     let open = Open::default();
-    if scan(&tx, &open) == 0 {
-        eprintln!("found no keyboard or mouse I can take over.\n{SETUP}");
-        std::process::exit(1);
-    }
-    // Pick up devices plugged in later (e.g. a Bluetooth mouse waking up).
+    // Pick up devices plugged in later (e.g. a Bluetooth mouse waking up),
+    // and those we may use once the setup is done.
     thread::spawn(move || {
         loop {
-            thread::sleep(Duration::from_secs(2));
             scan(&tx, &open);
+            if open.lock().unwrap().is_empty() {
+                let why = match std::fs::read_dir("/dev/input") {
+                    Err(e) => format!("can't read /dev/input: {e}"),
+                    Ok(_) => "found no keyboard or mouse it may take over".into(),
+                };
+                crate::app::set_problem("devices", Some(setup_problem(&why)));
+            } else {
+                crate::app::set_problem("devices", None);
+            }
+            let display = rdev::display_size().err().map(|e| crate::app::Problem {
+                title: "Can't read the screen size".into(),
+                detail: format!(
+                    "{e:?}. KVM Server needs an X11 or XWayland display; until then it \
+                     assumes 1920x1080."
+                ),
+                commands: None,
+            });
+            crate::app::set_problem("display", display);
+            thread::sleep(Duration::from_secs(2));
         }
     });
 
@@ -263,10 +306,28 @@ pub fn capture(state: State) {
             Err(RecvTimeoutError::Disconnected) => return,
         };
         if let Err(e) = result.and_then(|()| input.keep_awake()) {
-            eprintln!("virtual input device failed: {e}");
-            std::process::exit(1);
+            // Input would stop reaching this desktop: give the devices back
+            // (their files close on exec) and start afresh, saying why.
+            restart(&format!(
+                "a virtual input device failed ({e}), so KVM Server restarted"
+            ));
         }
     }
+}
+
+/// Replaces this process with a fresh copy of itself, which shows `why`.
+fn restart(why: &str) -> ! {
+    use std::os::unix::process::CommandExt;
+    eprintln!("{why}");
+    let exe = std::env::current_exe();
+    let err = match exe {
+        Ok(exe) => std::process::Command::new(exe)
+            .env("KVM_RESTARTED_BECAUSE", why)
+            .exec(),
+        Err(e) => e,
+    };
+    eprintln!("restart failed: {err}");
+    std::process::exit(1)
 }
 
 /// A virtual device that looks like `dev` to the desktop.
@@ -330,13 +391,7 @@ fn scan(tx: &Sender<Msg>, open: &Open) -> usize {
         let twin = match twin(&probe) {
             Ok(twin) => twin,
             Err(e) => {
-                static ONCE: AtomicBool = AtomicBool::new(false);
-                let setup = if ONCE.swap(true, Ordering::Relaxed) {
-                    ""
-                } else {
-                    SETUP
-                };
-                eprintln!("can't create a virtual input device: {e}\n{setup}");
+                crate::app::warn(format!("can't create a virtual input device: {e}"));
                 FAILED.lock().unwrap().insert(path, Instant::now());
                 continue;
             }
@@ -363,7 +418,7 @@ fn scan(tx: &Sender<Msg>, open: &Open) -> usize {
             continue;
         };
         if let Err(e) = dev.grab() {
-            eprintln!("can't take over {}: {e}", path.display());
+            crate::app::warn(format!("can't take over {}: {e}", path.display()));
             FAILED.lock().unwrap().insert(path, Instant::now());
             continue;
         }
@@ -379,7 +434,7 @@ fn scan(tx: &Sender<Msg>, open: &Open) -> usize {
             }
             let _ = dev.set_nonblocking(false);
         }
-        println!("using {} ({})", dev.name().unwrap_or("?"), path.display());
+        crate::app::info(format!("using {}", dev.name().unwrap_or("?")));
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let _ = tx.send(Msg::Added(id, twin));
         open.lock().unwrap().insert(path.clone());

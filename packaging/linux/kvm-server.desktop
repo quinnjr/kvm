@@ -1,8 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=KVM Server Settings
-Comment=Password and connection settings for kvm-server
-Exec=kvm-server --settings
+Name=KVM Server
+Comment=Share this keyboard and mouse with another computer
+Exec=kvm-server
 Icon=kvm-server
+StartupWMClass=kvm-server
 Terminal=false
 Categories=Utility;
